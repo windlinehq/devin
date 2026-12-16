@@ -1,0 +1,164 @@
+# @windline/devin
+
+`windline-devin` provides Windline's `inference@1` scope through Devin CLI's ACP v1 interface. It discovers models with `devin models list`, opens a private Devin profile for each provider installation, and keeps a small session cache so later Agent turns can load the same native Devin session.
+
+## Local setup
+
+This checkout expects the sibling `../core` and `../agent` repositories. Build the SDK and install dependencies:
+
+```sh
+(cd ../core && bun install && bun run build:sdk)
+(cd ../agent && bun install)
+bun install
+```
+
+Copy the Agent and Devin plugins to a local Windline home and link their installed dependencies:
+
+```sh
+export WINDLINE_HOME="$(mktemp -d)"
+mkdir -p "$WINDLINE_HOME/plugins/windline-agent" "$WINDLINE_HOME/plugins/windline-devin"
+cp -R ../agent/windline.json ../agent/src "$WINDLINE_HOME/plugins/windline-agent/"
+cp -R windline.json src "$WINDLINE_HOME/plugins/windline-devin/"
+ln -s "$(cd ../agent && pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
+ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-devin/node_modules"
+```
+
+Set `[windline-devin]` in `$WINDLINE_HOME/config.toml`:
+
+```toml
+[windline-devin]
+# Optional executable path. By default, the provider runs `devin` from PATH.
+# devinPath = "/path/to/devin"
+allowNativeTools = false
+# handoffTokenCap = 16000
+# sessionCacheTtlDays = 30
+```
+
+The provider gives Devin a private `HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, cache, state, runtime, and temporary directory under `data/windline-devin`. In particular, `XDG_DATA_HOME` is `data/windline-devin/data`; Devin's credentials are kept at `data/windline-devin/data/devin/credentials.toml`. The provider does not inherit host Devin credentials, config, or XDG paths. `devin login` writes to this isolated profile. It does not use a host login as a fallback.
+
+Check plugin loading and the model catalog:
+
+```sh
+bun ../core/bin/windline.ts config validate
+bun ../core/bin/windline.ts plugin list
+bun ../core/bin/windline.ts plugin devin models --json
+```
+
+The catalog includes model variants such as `swe-2-1-low`. The adapter maps SWE-2.1 Low to the Devin ACP model option `swe-2-1-medium` and sets the separate `thought_level` option to `low`, which is how Devin's CLI represents that variant.
+
+## Authentication commands
+
+```sh
+bun ../core/bin/windline.ts plugin devin login
+bun ../core/bin/windline.ts plugin devin logout
+bun ../core/bin/windline.ts plugin devin status --json
+bun ../core/bin/windline.ts plugin devin models --json
+```
+
+`login`, `logout`, and `status` run through the isolated Devin profile. `status --json` reports whether that profile is logged in. `models --json` uses the same private config and data directories as Agent runs.
+
+## Native tool permissions
+
+Devin's ACP server does not offer a way to disable all native tools. The provider reports the observed active native tool set, even when native tools have not been approved for a Windline request. Core Agent therefore requires all of these settings and grants before it will start a turn:
+
+- `[windline-agent] allowUnmediatedNativeTools = true`
+- `[windline-devin] allowNativeTools = true`
+- `inference.native_tools.use` for the Core `root` user and the `plugin:windline-agent` service user
+- A run request with `allowNativeTools = true`; Core Agent supplies this after its own checks
+
+The active native tool names observed with Devin CLI 3000.17.20 in ask mode are `find_file_by_name`, `get_output`, `grep`, `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `notebook_read`, `read`, `read_page_content`, `todo_write`, `web_search`, and `webfetch`. The same session reported `exec`, `write`, `edit`, `apply_patch`, and `run_subagent` as turned off. Tool availability can vary with Devin CLI releases.
+
+The adapter sets each session to `mode = "ask"` before prompting. Ask mode requests approval for supported tool actions; it is not an operating-system sandbox and does not turn native tools off. Do not treat it as a filesystem or network boundary. Devin runs from a private scratch workspace under the plugin data directory rather than the Agent project's working directory. The adapter does not copy project files into that scratch directory.
+
+Windline `tools@1` tools use a separate local HTTP MCP server. The adapter gives Devin a temporary bearer token for that server and only approves calls whose ACP permission metadata matches a tool registered for the current Windline run. Those calls are bridged to the corresponding `tools@1` provider and retain Windline's tool permissions and records.
+
+## Agent CLI example
+
+Core checks permissions when each operation runs. The Agent CLI uses Core's `root` user for project and session commands and the `plugin:windline-agent` principal for inference. Attach that principal to a service user, then grant both identities the Agent and Devin permissions below:
+
+```ts
+import { startCore } from "@windline/core";
+
+const home = process.env.WINDLINE_HOME;
+if (!home) throw new Error("Set WINDLINE_HOME to the intended Windline home.");
+
+const core = await startCore({ home });
+try {
+  const serviceId = "windline-agent-service";
+  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
+  core.permissions.attachPrincipal("plugin:windline-agent", service.id);
+  const grants = [
+    "agent.projects.read",
+    "agent.projects.write",
+    "agent.sessions.create",
+    "agent.sessions.*",
+    "inference.models.read",
+    "inference.run",
+    "inference.providers.windline-devin.run",
+    "inference.native_tools.use",
+  ];
+  for (const permission of grants) {
+    core.permissions.grantUserPermission(service.id, permission);
+    core.permissions.grantUserPermission("root", permission);
+  }
+} finally {
+  await core.stop();
+}
+```
+
+Enable both native-tool settings in `$WINDLINE_HOME/config.toml` when using Agent sessions:
+
+```toml
+[windline-agent]
+allowUnmediatedNativeTools = true
+
+[windline-devin]
+allowNativeTools = true
+```
+
+Then create a project and session:
+
+```sh
+bun ../core/bin/windline.ts plugin agent project create \
+  --name demo --workspace "$PWD" \
+  --provider windline-devin --model swe-2-1-low --json
+bun ../core/bin/windline.ts plugin agent session create \
+  --project PROJECT_ID --title "Devin conversation" --json
+bun ../core/bin/windline.ts plugin agent session send SESSION_ID "Summarize this workspace"
+bun ../core/bin/windline.ts plugin agent session resume SESSION_ID
+```
+
+`session resume` reads a follow-up message from standard input and exits at EOF. The provider uses ACP `session/load` for compatible turns and records the native session id in a private, rebuildable cache under the plugin data directory.
+
+## Tests
+
+Build the sibling SDK, then run the offline tests and typecheck:
+
+```sh
+(cd ../core && bun run build:sdk)
+bun test
+bun run typecheck
+```
+
+The offline integration test uses a fake `devin` executable but starts Core and runs its Agent CLI project, session, send, and resume commands in separate processes. The fake speaks ACP v1, exercises session creation and load, verifies ask mode and model selection, and makes an actual HTTP MCP `tools/call` request to the provider's local server. It checks that only the new prompt is sent on resume and that the native session id stays the same. No Devin account or network access is needed.
+
+## Optional live smoke tests
+
+The two-turn live test is skipped unless `WINDLINE_DEVIN_LIVE=1`. It requires the installed `devin` CLI and an explicit credentials file path in `DEVIN_CREDENTIALS_FILE`. It copies that file into a private temporary `data/devin/credentials.toml` with mode `0600`, runs two SWE-2.1 Low turns through Core Agent CLI, checks exact nonce recall and the same native session id, then reads the isolated Devin database in read-only mode to confirm `swe-2-1-low`, ask mode, and no tool calls.
+
+```sh
+WINDLINE_DEVIN_LIVE=1 \
+DEVIN_CREDENTIALS_FILE=/path/to/devin/credentials.toml \
+bun test test/live.test.ts
+```
+
+A second, separate live test invokes the fixture `get_weather` tool through the actual Windline MCP bridge. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports the fixture temperature:
+
+```sh
+WINDLINE_DEVIN_LIVE=1 \
+WINDLINE_DEVIN_LIVE_TOOLS=1 \
+DEVIN_CREDENTIALS_FILE=/path/to/devin/credentials.toml \
+bun test test/live.test.ts
+```
+
+Both tests copy only the explicitly supplied credentials file, use private temporary directories, omit the host XDG and Devin environment from Core CLI child processes, redact captured output on failure, and remove their temporary Windline home afterward. Live tests make requests to Devin using the selected account.
