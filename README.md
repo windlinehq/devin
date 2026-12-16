@@ -38,6 +38,10 @@ allowNativeTools = false
 
 The provider gives Devin a private `HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, cache, state, runtime, and temporary directory under `data/windline-devin`. In particular, `XDG_DATA_HOME` is `data/windline-devin/data`; Devin's credentials are kept at `data/windline-devin/data/devin/credentials.toml`. The provider does not inherit host Devin credentials, config, or XDG paths. `devin login` writes to this isolated profile. It does not use a host login as a fallback.
 
+## Runtime settings
+
+The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-devin/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-devin.read` and `settings.providers.windline-devin.write`, delegated to this provider. Devin's built-in tool configuration remains controlled by plugin config, and does not bypass Windline's per-run `inference.native_tools.use` permission.
+
 Check plugin loading and the model catalog:
 
 ```sh

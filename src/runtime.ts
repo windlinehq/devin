@@ -15,6 +15,7 @@ import type {
   PluginContext,
   ProviderCapabilities,
   ReasoningEffort,
+  SettingsPatch,
   TokenUsage,
   ToolResult,
   ToolResultPart,
@@ -302,6 +303,8 @@ export type DevinRuntimeDependencies = Partial<RuntimeDependencies>;
 export class DevinRuntime {
   private context?: PluginContext;
   private config: DevinConfig = {};
+  private handoffTokenCapOverride?: number;
+  private acceptingRuns = true;
   private closed = false;
   private modelCache?: ModelCache;
   private readonly controllers = new Set<AbortController>();
@@ -323,8 +326,35 @@ export class DevinRuntime {
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
-    this.config = context.config as DevinConfig;
+    this.config = structuredClone(context.config as DevinConfig);
     this.validateConfig(this.config);
+  }
+
+  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+    return {
+      handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
+      handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
+      enabled: this.acceptingRuns,
+    };
+  }
+
+  applySettings(patch: SettingsPatch): void {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+      throw new TypeError("Unsupported runtime setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
+      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
+      throw new TypeError("Invalid handoff token cap.");
+    }
+    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap")) {
+      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
+    }
+    if (Object.hasOwn(patch, "enabled")) {
+      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
+    }
   }
 
   async close(): Promise<void> {
@@ -501,6 +531,8 @@ export class DevinRuntime {
         throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
       }
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
+
+      if (!this.acceptingRuns) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider settings.");
 
       const event = requestData(original, call.caller, exposedToolSpecs);
       let result: InferenceRunResult | undefined;
@@ -774,7 +806,7 @@ export class DevinRuntime {
         req: effectiveRequest,
         opts: { ...options, signal: controller.signal },
         config: {
-          ...(this.config.handoffTokenCap === undefined ? {} : { handoffTokenCap: this.config.handoffTokenCap }),
+          handoffTokenCap: this.settingsValues().handoffTokenCap,
           ...(this.config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: this.config.sessionCacheTtlDays }),
         },
       });

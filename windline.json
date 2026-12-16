@@ -2,7 +2,11 @@
   "name": "windline-devin",
   "shortname": "devin",
   "entry": "src/index.ts",
-  "provides": ["inference@1"],
+  "provides": ["inference@1", "settings@1"],
+  "permissions": [
+    "settings.providers.windline-devin.read",
+    "settings.providers.windline-devin.write"
+  ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
