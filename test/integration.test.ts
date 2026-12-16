@@ -12,19 +12,30 @@ const agentRepo = resolve(repoRoot, "../agent");
 const coreCli = join(coreRepo, "bin/windline.ts");
 const activeRoots: string[] = [];
 const nativeNames = [
+  "add_workspace_directory",
+  "edit",
+  "exec",
   "find_file_by_name",
   "get_output",
   "grep",
+  "kill_shell",
   "mcp_call_tool",
   "mcp_list_servers",
   "mcp_list_tools",
   "mcp_read_resource",
+  "notebook_edit",
   "notebook_read",
   "read",
   "read_page_content",
+  "read_subagent",
+  "request_scope",
+  "run_subagent",
+  "skill",
   "todo_write",
   "web_search",
   "webfetch",
+  "write",
+  "write_to_process",
 ];
 
 afterEach(async () => {
@@ -128,7 +139,6 @@ async function createOfflineHome(): Promise<{
     "[windline-devin]",
     `devinPath = ${JSON.stringify(fakeCli)}`,
     "allowNativeTools = true",
-    'readOnlyTools = ["get_weather"]',
     "",
   ].join("\n"));
   const fixtureCredential = await writeCredentials(pluginDataDir);
@@ -319,6 +329,8 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       expect(launch.args).toContain("in-process");
       expect(launch.args).toContain("--model");
       expect(launch.args).toContain("swe-2-1-low");
+      expect(launch.args.some((arg: string) => /^--(?:permission-)?mode(?:=|$)/.test(arg))).toBe(false);
+      expect(launch.env.modeEnvNames).toEqual([]);
       expect(launch.env).toMatchObject({
         home: join(env.pluginDataDir, "home"),
         xdgDataHome: join(env.pluginDataDir, "data"),
@@ -354,6 +366,13 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       ]);
     }
     expect(loaded[0]?.message.params.sessionId).toBe("devin-offline-session-01");
+    const createResponse = records.find((record) => record.type === "acp" && record.direction === "server" &&
+      record.message.id === created[0]?.message.id && record.message.result)?.message.result as Record<string, any> | undefined;
+    expect(createResponse?.configOptions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "mode", currentValue: "accept-edits" }),
+      expect.objectContaining({ id: "model", currentValue: "swe-2-1-medium" }),
+      expect.objectContaining({ id: "thought_level", currentValue: "low" }),
+    ]));
     const loadResponse = records.find((record) => record.type === "acp" && record.direction === "server" &&
       record.message.id === loaded[0]?.message.id && record.message.result &&
       !Object.hasOwn(record.message.result, "sessionId"))?.message.result as Record<string, any> | undefined;
@@ -362,15 +381,15 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       expect.objectContaining({ id: "model", currentValue: "swe-2-1-medium" }),
       expect.objectContaining({ id: "thought_level", currentValue: "low" }),
       expect.objectContaining({ id: "speed", currentValue: "standard" }),
-      expect.objectContaining({ id: "mode", currentValue: "ask" }),
+      expect.objectContaining({ id: "mode", currentValue: "accept-edits" }),
     ]));
-
-    const modeRequests = acpRequests.filter((record) => record.message.method === "session/set_config_option" && record.message.params.configId === "mode");
-    expect(modeRequests.length).toBeGreaterThanOrEqual(1);
-    expect(modeRequests.every((record) => record.message.params.value === "ask")).toBe(true);
-    expect(modeRequests.map((record) => record.message.params.sessionId)).toEqual(expect.arrayContaining([
-      "devin-offline-session-01",
-    ]));
+    expect(created[0]?.message.params).not.toHaveProperty("mode");
+    expect(loaded[0]?.message.params).not.toHaveProperty("mode");
+    expect(acpRequests.some((record) => record.message.method === "session/set_mode")).toBe(false);
+    expect(acpRequests.filter((record) => record.message.method === "session/set_config_option")
+      .every((record) => record.message.params.configId !== "mode")).toBe(true);
+    const config = await readFile(join(env.home, "config.toml"), "utf8");
+    expect(config).not.toMatch(/^\s*(?:readOnlyTools|mode)\s*=/m);
 
     const prompts = records.filter((record) => record.type === "prompt");
     expect(prompts).toHaveLength(2);
@@ -390,12 +409,14 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       toolCallId: "mcp_call_tool:0#offline-42",
     });
     const permissionCalls = records.filter((record) => record.type === "acp" && record.direction === "client" && record.message.method === "session/request_permission");
-    expect(permissionCalls).toHaveLength(2);
+    expect(permissionCalls).toHaveLength(3);
     expect(permissionCalls.map((record) => record.message.params.toolCall.toolCallId)).toEqual([
       "mcp_call_tool:0#offline-denied",
       "mcp_call_tool:0#offline-42",
+      "read:offline-denied",
     ]);
     expect(permissionCalls[1]?.message.params.toolCall._meta["cognition.ai/permissionRule"]).toBe("mcp__windline__get_weather");
+    expect(records.find((record) => record.type === "native-permission-check")).toMatchObject({ deniedOption: "reject-native" });
     const updates = records.filter((record) => record.type === "acp" && record.direction === "client" && record.message.method === "session/update");
     const discovery = updates.find((record) => record.message.params.update?._meta?.["cognition.ai/inferenceToolName"] === "mcp_list_tools");
     expect(discovery?.message.params.update.rawInput).toEqual({ server_name: "windline" });
@@ -407,7 +428,8 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
         "cognition.ai/inferenceToolName": "mcp__windline__get_weather",
       },
     });
-    const toolUpdate = updates.find((record) => record.message.params.update?.sessionUpdate === "tool_call_update");
+    const toolUpdate = updates.find((record) => record.message.params.update?.sessionUpdate === "tool_call_update" &&
+      record.message.params.update.toolCallId === "mcp_call_tool:0#offline-42");
     expect(toolUpdate?.message.params.update.toolCallId).toBe("mcp_call_tool:0#offline-42");
 
     const mcpRequests = records.filter((record) => record.type === "mcp-http");
@@ -415,8 +437,9 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       "initialize", "notifications/initialized", "tools/list", "tools/call",
     ]);
     expect(mcpRequests.find((record) => record.method === "tools/list")?.result?.tools).toEqual([
-      expect.objectContaining({ name: "get_weather", annotations: { readOnlyHint: true } }),
+      expect.objectContaining({ name: "get_weather" }),
     ]);
+    expect(mcpRequests.find((record) => record.method === "tools/list")?.result?.tools[0]).not.toHaveProperty("annotations");
     expect(mcpRequests.find((record) => record.method === "tools/call")?.request.params).toEqual({
       name: "get_weather",
       arguments: { city: "Paris", country: "FR" },

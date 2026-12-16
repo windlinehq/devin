@@ -84,7 +84,6 @@ async function createLiveHome(includeWeatherTool: boolean): Promise<LiveHome> {
     "[windline-devin]",
     `devinPath = ${JSON.stringify(devinPath)}`,
     "allowNativeTools = true",
-    ...(includeWeatherTool ? ['readOnlyTools = ["get_weather"]'] : []),
     "",
   ].join("\n"), { mode: 0o600 });
 
@@ -201,11 +200,11 @@ function chainMessages(db: Database, sessionId: string, mainChainId: string): Ar
   return messages.reverse();
 }
 
-function verifyStoredModelAndMode(
+function verifyStoredSession(
   pluginDataDir: string,
   nativeId: string,
   options: { minimumAssistantMessages?: number; requireNoTools?: boolean } = {},
-): { nativeId: string; assistantModels: string[] } {
+): { nativeId: string; mode: string; assistantModels: string[] } {
   const dbPath = join(pluginDataDir, "data", "devin", "cli", "sessions.db");
   const db = new Database(dbPath, { readonly: true });
   try {
@@ -218,8 +217,11 @@ function verifyStoredModelAndMode(
     }>;
     if (rows.length !== 1) throw new Error("Devin did not record exactly one isolated session.");
     const session = rows[0]!;
-    if (session.model !== "swe-2-1-low" || session.agent_mode !== "ask") {
-      throw new Error("The isolated Devin session did not persist SWE 2.1 Low in ask mode.");
+    if (session.model !== "swe-2-1-low") {
+      throw new Error("The isolated Devin session did not persist SWE 2.1 Low.");
+    }
+    if (typeof session.agent_mode !== "string" || session.agent_mode.length === 0) {
+      throw new Error("The isolated Devin session did not persist an agent mode.");
     }
     const workingDirectory = relative(pluginDataDir, session.working_directory);
     if (isAbsolute(workingDirectory) || workingDirectory === ".." || workingDirectory.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`)) {
@@ -242,7 +244,7 @@ function verifyStoredModelAndMode(
     if (options.requireNoTools !== false && (hasToolCall || toolRows.count !== 0 || toolMessages.length !== 0)) {
       throw new Error("The no-tools Devin transcript contains a tool call.");
     }
-    return { nativeId: session.id, assistantModels };
+    return { nativeId: session.id, mode: session.agent_mode, assistantModels };
   } finally {
     db.close();
   }
@@ -302,9 +304,9 @@ test.skipIf(!liveRequested)("runs two SWE 2.1 Low turns through Core Agent CLI w
     if (firstNativeId !== secondNativeId) throw new Error("Devin resumed a different native session.");
 
     phase = "checking the isolated Devin database";
-    const stored = verifyStoredModelAndMode(env.pluginDataDir, firstNativeId);
+    const stored = verifyStoredSession(env.pluginDataDir, firstNativeId);
     if (stored.nativeId !== firstNativeId) throw new Error("The cache id does not match the isolated Devin database.");
-    console.log(`Devin live smoke passed: model=swe-2-1-low mode=ask turns=2 tools=0 replies=[${safeReply(first.text ?? "")}, ${safeReply(second.text ?? "")}].`);
+    console.log(`Devin live smoke passed: model=swe-2-1-low mode=${stored.mode} turns=2 tools=0 replies=[${safeReply(first.text ?? "")}, ${safeReply(second.text ?? "")}].`);
   } catch (error) {
     const safeDetail = error instanceof Error && error.message.startsWith("Core CLI failure:")
       ? error.message
@@ -359,14 +361,14 @@ test.skipIf(!liveRequested || !toolsRequested)("invokes the isolated Windline ge
       throw new Error("The Windline fixture did not receive exactly one Paris weather request.");
     }
     const liveSession = await nativeSessionId(env.pluginDataDir, sessionId);
-    const stored = verifyStoredModelAndMode(env.pluginDataDir, liveSession, {
+    const stored = verifyStoredSession(env.pluginDataDir, liveSession, {
       minimumAssistantMessages: 1,
       requireNoTools: false,
     });
     if (stored.assistantModels.length < 1 || stored.assistantModels.some((model) => model !== "swe-2-1-low")) {
       throw new Error("The tool-enabled Devin session did not use SWE 2.1 Low.");
     }
-    console.log("Devin live MCP smoke passed: model=swe-2-1-low tool=get_weather calls=1.");
+    console.log(`Devin live MCP smoke passed: model=swe-2-1-low mode=${stored.mode} tool=get_weather calls=1.`);
   } catch (error) {
     const safeDetail = error instanceof Error && error.message.startsWith("Core CLI failure:")
       ? error.message

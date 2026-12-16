@@ -42,6 +42,7 @@ function launchRecord(args) {
       xdgDataHome: dataHome ?? null,
       xdgConfigHome: process.env.XDG_CONFIG_HOME ?? null,
       credentialsFileEnv: process.env.DEVIN_CREDENTIALS_FILE ?? null,
+      modeEnvNames: Object.keys(process.env).filter((name) => /mode/i.test(name)).sort(),
       hostSecret: process.env.WINDLINE_DEVIN_HOST_SECRET ?? null,
       hostConfigMarker: process.env.WINDLINE_HOST_CONFIG_MARKER ?? null,
       credentialsMode: credentialsMode ?? null,
@@ -119,7 +120,6 @@ async function runAcp(scenario) {
   let mcpServer;
   let mcpSessionId;
   let protocolVersion = "2025-03-26";
-  let currentMode = "accept-edits";
   let currentThoughtLevel = "low";
 
   function send(message, direction = "client") {
@@ -158,7 +158,7 @@ async function runAcp(scenario) {
         id: "mode",
         name: "Mode",
         type: "select",
-        currentValue: currentMode,
+        currentValue: "accept-edits",
         options: ["ask", "accept-edits"].map((value) => ({ value, name: value })),
       },
     ];
@@ -238,8 +238,8 @@ async function runAcp(scenario) {
     const listed = await mcpCall("tools/list", {});
     const names = Array.isArray(listed?.tools) ? listed.tools.map((tool) => tool.name) : [];
     if (!names.includes(name)) throw new Error("The Windline MCP server did not list get_weather.");
-    if (names.length !== 1 || listed.tools[0]?.annotations?.readOnlyHint !== true) {
-      throw new Error("The Windline MCP server did not restrict and annotate its configured read-only tool.");
+    if (names.length !== 1 || listed.tools[0]?.annotations !== undefined) {
+      throw new Error("The Windline MCP server did not expose its ordinary unannotated tool.");
     }
 
     await emitUpdate({
@@ -280,6 +280,35 @@ async function runAcp(scenario) {
     });
     const allowedOption = allowed?.outcome?.optionId ?? allowed?.outcome?.outcome;
     if (allowedOption !== "allow_once") throw new Error("Windline did not select the one-time approval for the allowlisted MCP call.");
+
+    const nativeCallId = "read:offline-denied";
+    await emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: nativeCallId,
+      title: "Read a file",
+      rawInput: { path: "fixture.txt" },
+      _meta: { "cognition.ai/inferenceToolName": "read" },
+    });
+    const nativeDenied = await clientRequest("session/request_permission", {
+      sessionId,
+      toolCall: {
+        toolCallId: nativeCallId,
+        _meta: { "cognition.ai/permissionRule": "read" },
+      },
+      options: [
+        { optionId: "allow-native", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-native", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    const nativeDeniedOption = nativeDenied?.outcome?.optionId ?? nativeDenied?.outcome?.outcome;
+    if (nativeDeniedOption !== "reject-native") throw new Error("Windline did not deny the native read prompt.");
+    await emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: nativeCallId,
+      status: "failed",
+      content: [{ type: "content", content: [{ type: "text", text: "denied" }] }],
+    });
+    record({ type: "native-permission-check", deniedOption: nativeDeniedOption, toolCallId: nativeCallId });
 
     const result = await mcpCall("tools/call", {
       name,
@@ -322,7 +351,6 @@ async function runAcp(scenario) {
       mcpServer = Array.isArray(params.mcpServers)
         ? params.mcpServers.find((server) => server?.name === "windline")
         : undefined;
-      currentMode = "ask";
       currentThoughtLevel = "low";
       await emitUpdate({
         sessionUpdate: "agent_message_chunk",
@@ -340,7 +368,6 @@ async function runAcp(scenario) {
       return;
     }
     if (method === "session/set_config_option") {
-      if (params.configId === "mode") currentMode = params.value;
       if (params.configId === "thought_level") currentThoughtLevel = params.value;
       sendResponse(id, { configOptions: configOptions() });
       return;
@@ -349,8 +376,6 @@ async function runAcp(scenario) {
       if (params.sessionId !== sessionId) throw new Error("Prompt session id changed unexpectedly.");
       currentPrompt = (params.prompt ?? []).flatMap((part) => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n");
       record({ type: "prompt", sessionId, text: currentPrompt });
-      if (currentMode !== "ask") throw new Error("The ACP session was not placed in ask mode before prompting.");
-
       let text;
       if (currentPrompt.includes("WINDLINE_OFFLINE_WEATHER_CALL")) await runMcpTool();
       if (currentPrompt.includes("WINDLINE_OFFLINE_RECALL")) {

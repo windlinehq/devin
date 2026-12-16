@@ -30,7 +30,6 @@ Set `[windline-devin]` in `$WINDLINE_HOME/config.toml`:
 # Optional executable path. By default, the provider runs `devin` from PATH.
 # devinPath = "/path/to/devin"
 allowNativeTools = false
-readOnlyTools = ["get_weather"]
 # handoffTokenCap = 16000
 # sessionCacheTtlDays = 30
 ```
@@ -67,11 +66,11 @@ Devin's ACP server does not offer a way to disable all native tools. The provide
 - `inference.native_tools.use` for the Core `root` user and the `plugin:windline-agent` service user
 - A run request with `allowNativeTools = true`; Core Agent supplies this after its own checks
 
-The active native tool names observed with Devin CLI 3000.17.20 in ask mode are `find_file_by_name`, `get_output`, `grep`, `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `notebook_read`, `read`, `read_page_content`, `todo_write`, `web_search`, and `webfetch`. The same session reported `exec`, `write`, `edit`, `apply_patch`, and `run_subagent` as turned off. Tool availability can vary with Devin CLI releases.
+The active native tool names observed in a Devin Code session are `add_workspace_directory`, `edit`, `exec`, `find_file_by_name`, `get_output`, `grep`, `kill_shell`, `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `notebook_edit`, `notebook_read`, `read`, `read_page_content`, `read_subagent`, `request_scope`, `run_subagent`, `skill`, `todo_write`, `web_search`, `webfetch`, `write`, and `write_to_process`. Tool availability can vary with Devin CLI releases.
 
-The adapter sets each session to `mode = "ask"` before prompting. Ask mode requests approval for supported tool actions; it is not an operating-system sandbox and does not turn native tools off. Do not treat it as a filesystem or network boundary. Devin runs from a private scratch workspace under the plugin data directory rather than the Agent project's working directory. The adapter does not copy project files into that scratch directory.
+The adapter does not set a Devin mode. A live session with no mode override stored `accept-edits`, Devin Code's default. In this mode Devin may apply native file edits in its private working directory without asking for approval. Mode is not an operating-system sandbox or a filesystem or network boundary. Devin runs from a private scratch workspace under the plugin data directory rather than the Agent project's working directory. The adapter does not copy project files into that scratch directory.
 
-Windline `tools@1` tools use a separate local HTTP MCP server. Devin ask mode refuses MCP tools without `annotations.readOnlyHint = true`, and `InferenceToolSpec` does not provide a trusted read-only declaration. Configure `[windline-devin] readOnlyTools` with the exact names of tools that have been audited as read-only. Only those names are listed to Devin, marked with the MCP read-only hint, and accepted for dispatch. The list has no wildcard support. Do not add write-capable or side-effecting tools. For example, the sample enables `get_weather`; validate the config with `bun ../core/bin/windline.ts config validate` before starting an Agent session. Leave `readOnlyTools` unset when no tool has passed that review.
+Windline `tools@1` tools use a separate local HTTP MCP server. By default, Devin receives the tool set exposed to the inference run, with no `annotations.readOnlyHint` added. The optional `readOnlyTools` setting preserves the earlier restricted behavior: when present, only the exact listed names are exposed and marked with `readOnlyHint = true`; an empty list exposes no tools. Use it when an operator needs to narrow the tool set. It has no wildcard support. Validate config with `bun ../core/bin/windline.ts config validate` before starting an Agent session.
 
 The adapter gives Devin a temporary bearer token for the local MCP server and only approves calls whose ACP permission metadata matches a configured tool for the current Windline run. Those calls are bridged to the corresponding `tools@1` provider and retain Windline's tool permissions and records.
 
@@ -145,11 +144,11 @@ bun test
 bun run typecheck
 ```
 
-The offline integration test uses a fake `devin` executable but starts Core and runs its Agent CLI project, session, send, and resume commands in separate processes. The fake speaks ACP v1, exercises session creation and load, verifies ask mode and model selection, and makes an actual HTTP MCP `tools/call` request to the provider's local server. It checks that only the new prompt is sent on resume and that the native session id stays the same. No Devin account or network access is needed.
+The offline integration test uses a fake `devin` executable but starts Core and runs its Agent CLI project, session, send, and resume commands in separate processes. The fake speaks ACP v1, exercises session creation and load, verifies the default mode is left untouched and the Low model and effort are selected, and makes an actual HTTP MCP `tools/call` request to the provider's local server using an ordinary unannotated tool. It checks that unrelated and native permission prompts are denied, only the new prompt is sent on resume, and the native session id stays the same. No Devin account or network access is needed.
 
 ## Optional live smoke tests
 
-The two-turn live test is skipped unless `WINDLINE_DEVIN_LIVE=1`. It requires the installed `devin` CLI and an explicit credentials file path in `DEVIN_CREDENTIALS_FILE`. It copies that file into a private temporary `data/devin/credentials.toml` with mode `0600`, runs two SWE-2.1 Low turns through Core Agent CLI, checks exact nonce recall and the same native session id, then reads the isolated Devin database in read-only mode to confirm `swe-2-1-low`, ask mode, and no tool calls.
+The two-turn live test is skipped unless `WINDLINE_DEVIN_LIVE=1`. It requires the installed `devin` CLI and an explicit credentials file path in `DEVIN_CREDENTIALS_FILE`. It copies that file into a private temporary `data/devin/credentials.toml` with mode `0600`, runs two SWE-2.1 Low turns through Core Agent CLI, checks exact nonce recall and the same native session id, then reads the isolated Devin database in read-only mode to confirm `swe-2-1-low` and no native tool calls. It reports the mode persisted by Devin without assuming a particular value.
 
 ```sh
 WINDLINE_DEVIN_LIVE=1 \
@@ -157,7 +156,7 @@ DEVIN_CREDENTIALS_FILE=/path/to/devin/credentials.toml \
 bun test test/live.test.ts
 ```
 
-A second, separate live test invokes the fixture `get_weather` tool through the actual Windline MCP bridge. Its `[windline-devin]` config sets `readOnlyTools = ["get_weather"]`. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports exactly 18 C:
+A second, separate live test invokes the ordinary unannotated fixture `get_weather` tool through the actual Windline MCP bridge, with no `readOnlyTools` config. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports exactly 18 C:
 
 ```sh
 WINDLINE_DEVIN_LIVE=1 \
