@@ -238,6 +238,9 @@ async function runAcp(scenario) {
     const listed = await mcpCall("tools/list", {});
     const names = Array.isArray(listed?.tools) ? listed.tools.map((tool) => tool.name) : [];
     if (!names.includes(name)) throw new Error("The Windline MCP server did not list get_weather.");
+    if (names.length !== 1 || listed.tools[0]?.annotations?.readOnlyHint !== true) {
+      throw new Error("The Windline MCP server did not restrict and annotate its configured read-only tool.");
+    }
 
     await emitUpdate({
       sessionUpdate: "tool_call",

@@ -15,6 +15,7 @@ afterEach(async () => {
 
 async function connectTools(
   specs: InferenceToolSpec[],
+  readOnlyTools: readonly string[],
   call: InferenceToolBridge["call"],
   signal = new AbortController().signal,
   events: InferenceStreamEvent[] = [],
@@ -24,7 +25,7 @@ async function connectTools(
   const opened = await openToolBridge(bridge, signal, (event) => {
     events.push(event);
     observeEvent?.(event);
-  });
+  }, readOnlyTools);
   const transport = new StreamableHTTPClientTransport(new URL(opened.server.url), {
     requestInit: { headers: Object.fromEntries(opened.server.headers.map(({ name, value }) => [name, value])) },
   });
@@ -62,7 +63,7 @@ describe("Windline Streamable HTTP tool bridge", () => {
       description: "A tool description that must be retained.",
       inputSchema,
     };
-    const { client, opened } = await connectTools([spec], async (_callId, _name, input) => {
+    const { client, opened } = await connectTools([spec], ["inspect"], async (_callId, _name, input) => {
       calledInput = input;
       return result;
     }, undefined, events);
@@ -78,6 +79,7 @@ describe("Windline Streamable HTTP tool bridge", () => {
       name: "inspect",
       description: "A tool description that must be retained.",
       inputSchema,
+      annotations: { readOnlyHint: true },
     });
 
     const input = { code: "AB" };
@@ -106,14 +108,43 @@ describe("Windline Streamable HTTP tool bridge", () => {
     expect(invalidEnd?.type === "tool_call_end" ? invalidEnd.result.errorCode : undefined).toBe("TOOL_INVALID_INPUT");
   });
 
+  it("exposes and dispatches only exact read-only names", async () => {
+    const specs: InferenceToolSpec[] = [
+      {
+        name: "read_data",
+        description: "Read data.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      },
+      {
+        name: "read_data_extra",
+        description: "An unlisted tool.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      },
+    ];
+    const dispatched: string[] = [];
+    const { client } = await connectTools(specs, ["read_data"], async (_callId, name) => {
+      dispatched.push(name);
+      return result;
+    });
+
+    const listed = await client.listTools();
+    expect(listed.tools).toEqual([
+      expect.objectContaining({ name: "read_data", annotations: { readOnlyHint: true } }),
+    ]);
+
+    const hiddenCall = await client.callTool({ name: "read_data_extra", arguments: {} });
+    expect(hiddenCall.isError).toBe(true);
+    expect(dispatched).toEqual([]);
+  });
+
   it("requires the per-run bearer token and never returns it in an auth error", async () => {
     const spec: InferenceToolSpec = {
       name: "ping",
       description: "A small test tool.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     };
-    const first = await openToolBridge({ list: () => [spec], call: async () => result }, new AbortController().signal, () => {});
-    const second = await openToolBridge({ list: () => [spec], call: async () => result }, new AbortController().signal, () => {});
+    const first = await openToolBridge({ list: () => [spec], call: async () => result }, new AbortController().signal, () => {}, ["ping"]);
+    const second = await openToolBridge({ list: () => [spec], call: async () => result }, new AbortController().signal, () => {}, ["ping"]);
     active.push({ client: new Client({ name: "cleanup-only", version: "1.0.0" }), bridge: first });
     active.push({ client: new Client({ name: "cleanup-only", version: "1.0.0" }), bridge: second });
 
@@ -146,7 +177,7 @@ describe("Windline Streamable HTTP tool bridge", () => {
       description: "Wait for a deferred result.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     };
-    const { client, opened } = await connectTools([spec], async () => {
+    const { client, opened } = await connectTools([spec], ["wait"], async () => {
       markStarted();
       return await new Promise<ToolResult>(() => {});
     }, controller.signal, events, (event) => {

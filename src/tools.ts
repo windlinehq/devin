@@ -36,7 +36,7 @@ function compileValidator(schema: Record<string, unknown>): Validator {
   }
 }
 
-function snapshotTools(bridge: InferenceToolBridge): Map<string, RegisteredTool> {
+function snapshotTools(bridge: InferenceToolBridge, readOnlyTools: readonly string[]): Map<string, RegisteredTool> {
   let listed: InferenceToolSpec[];
   try {
     listed = bridge.list();
@@ -49,8 +49,13 @@ function snapshotTools(bridge: InferenceToolBridge): Map<string, RegisteredTool>
   }
 
   const tools = new Map<string, RegisteredTool>();
+  const allowedNames = new Set(readOnlyTools);
   for (const tool of listed) {
-    if (!isRecord(tool) || typeof tool.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || tools.has(tool.name)) {
+    if (!isRecord(tool) || typeof tool.name !== "string") {
+      throw new DevinError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
+    }
+    if (!allowedNames.has(tool.name)) continue;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || tools.has(tool.name)) {
       throw new DevinError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
     }
     if (typeof tool.description !== "string" || !isRecord(tool.inputSchema)) {
@@ -200,10 +205,11 @@ export async function openToolBridge(
   bridge: InferenceToolBridge,
   signal: AbortSignal,
   emit: RunEventCallback,
+  readOnlyTools: readonly string[] = [],
 ): Promise<OpenToolBridgeResult> {
   if (signal.aborted) throw new DevinError("cancelled", "Opening the Windline tool bridge was cancelled.");
 
-  const tools = snapshotTools(bridge);
+  const tools = snapshotTools(bridge, readOnlyTools);
   const token = randomBytes(32).toString("hex");
   const closeController = new AbortController();
   const activeCalls = new Set<Promise<CallToolResult>>();
@@ -223,6 +229,7 @@ export async function openToolBridge(
       name: spec.name,
       description: spec.description,
       inputSchema: spec.inputSchema,
+      annotations: { readOnlyHint: true },
     })),
   }));
   mcpServer.setRequestHandler(CallToolRequestSchema, (request, extra) => {

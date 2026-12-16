@@ -30,6 +30,7 @@ Set `[windline-devin]` in `$WINDLINE_HOME/config.toml`:
 # Optional executable path. By default, the provider runs `devin` from PATH.
 # devinPath = "/path/to/devin"
 allowNativeTools = false
+readOnlyTools = ["get_weather"]
 # handoffTokenCap = 16000
 # sessionCacheTtlDays = 30
 ```
@@ -70,7 +71,9 @@ The active native tool names observed with Devin CLI 3000.17.20 in ask mode are 
 
 The adapter sets each session to `mode = "ask"` before prompting. Ask mode requests approval for supported tool actions; it is not an operating-system sandbox and does not turn native tools off. Do not treat it as a filesystem or network boundary. Devin runs from a private scratch workspace under the plugin data directory rather than the Agent project's working directory. The adapter does not copy project files into that scratch directory.
 
-Windline `tools@1` tools use a separate local HTTP MCP server. The adapter gives Devin a temporary bearer token for that server and only approves calls whose ACP permission metadata matches a tool registered for the current Windline run. Those calls are bridged to the corresponding `tools@1` provider and retain Windline's tool permissions and records.
+Windline `tools@1` tools use a separate local HTTP MCP server. Devin ask mode refuses MCP tools without `annotations.readOnlyHint = true`, and `InferenceToolSpec` does not provide a trusted read-only declaration. Configure `[windline-devin] readOnlyTools` with the exact names of tools that have been audited as read-only. Only those names are listed to Devin, marked with the MCP read-only hint, and accepted for dispatch. The list has no wildcard support. Do not add write-capable or side-effecting tools. For example, the sample enables `get_weather`; validate the config with `bun ../core/bin/windline.ts config validate` before starting an Agent session. Leave `readOnlyTools` unset when no tool has passed that review.
+
+The adapter gives Devin a temporary bearer token for the local MCP server and only approves calls whose ACP permission metadata matches a configured tool for the current Windline run. Those calls are bridged to the corresponding `tools@1` provider and retain Windline's tool permissions and records.
 
 ## Agent CLI example
 
@@ -154,7 +157,7 @@ DEVIN_CREDENTIALS_FILE=/path/to/devin/credentials.toml \
 bun test test/live.test.ts
 ```
 
-A second, separate live test invokes the fixture `get_weather` tool through the actual Windline MCP bridge. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports the fixture temperature:
+A second, separate live test invokes the fixture `get_weather` tool through the actual Windline MCP bridge. Its `[windline-devin]` config sets `readOnlyTools = ["get_weather"]`. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports exactly 18 C:
 
 ```sh
 WINDLINE_DEVIN_LIVE=1 \

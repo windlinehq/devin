@@ -128,6 +128,7 @@ async function createOfflineHome(): Promise<{
     "[windline-devin]",
     `devinPath = ${JSON.stringify(fakeCli)}`,
     "allowNativeTools = true",
+    'readOnlyTools = ["get_weather"]',
     "",
   ].join("\n"));
   const fixtureCredential = await writeCredentials(pluginDataDir);
@@ -412,6 +413,9 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
     const mcpRequests = records.filter((record) => record.type === "mcp-http");
     expect(mcpRequests.map((record) => record.method)).toEqual([
       "initialize", "notifications/initialized", "tools/list", "tools/call",
+    ]);
+    expect(mcpRequests.find((record) => record.method === "tools/list")?.result?.tools).toEqual([
+      expect.objectContaining({ name: "get_weather", annotations: { readOnlyHint: true } }),
     ]);
     expect(mcpRequests.find((record) => record.method === "tools/call")?.request.params).toEqual({
       name: "get_weather",

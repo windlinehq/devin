@@ -1,4 +1,4 @@
-import { afterEach, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -18,6 +18,7 @@ const credentialsSource = process.env.DEVIN_CREDENTIALS_FILE ?? "";
 const cliTimeoutMs = 120_000;
 const liveTimeoutMs = 480_000;
 const expectedCompactionWarning = 'plugin windline-agent: Inference provider "windline-devin" compacts without exposing boundaries; transcript continuity may be degraded.';
+const expectedWeatherTemperature = /(?<![\d.+-])18\s*°?\s*C\b/i;
 
 type CliResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean };
 type LiveHome = { root: string; home: string; workspace: string; pluginDataDir: string; toolLog: string };
@@ -83,6 +84,7 @@ async function createLiveHome(includeWeatherTool: boolean): Promise<LiveHome> {
     "[windline-devin]",
     `devinPath = ${JSON.stringify(devinPath)}`,
     "allowNativeTools = true",
+    ...(includeWeatherTool ? ['readOnlyTools = ["get_weather"]'] : []),
     "",
   ].join("\n"), { mode: 0o600 });
 
@@ -313,6 +315,14 @@ test.skipIf(!liveRequested)("runs two SWE 2.1 Low turns through Core Agent CLI w
   }
 }, liveTimeoutMs);
 
+test("matches only the exact fixture temperature in Celsius", () => {
+  expect(expectedWeatherTemperature.test("Paris: 18 C and clear.")).toBe(true);
+  expect(expectedWeatherTemperature.test("Paris: 18°C and clear.")).toBe(true);
+  expect(expectedWeatherTemperature.test("Paris: 118 C and clear.")).toBe(false);
+  expect(expectedWeatherTemperature.test("Paris: 18.5 C and clear.")).toBe(false);
+  expect(expectedWeatherTemperature.test("Paris: -18 C and clear.")).toBe(false);
+});
+
 test.skipIf(!liveRequested || !toolsRequested)("invokes the isolated Windline get_weather MCP tool through live Devin", async () => {
   let phase = "checking required inputs";
   let env: LiveHome | undefined;
@@ -338,7 +348,7 @@ test.skipIf(!liveRequested || !toolsRequested)("invokes the isolated Windline ge
       "Use windline MCP get_weather exactly once with city Paris country FR, report the fixture temperature. Do not use any other sources or tools.",
       "--json",
     ])).stdout);
-    if (output.outcome !== "completed" || !/18\s*(?:°\s*)?C\b/i.test(output.text ?? "")) {
+    if (output.outcome !== "completed" || !expectedWeatherTemperature.test(output.text ?? "")) {
       throw new Error("Devin did not report the weather fixture result.");
     }
 

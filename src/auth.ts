@@ -8,6 +8,7 @@ import { DevinError } from "./errors.js";
 export type DevinConfig = {
   devinPath?: string;
   allowNativeTools?: boolean;
+  readOnlyTools?: string[];
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
 };
