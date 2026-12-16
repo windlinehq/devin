@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginContext } from "@windline/sdk";
@@ -71,6 +71,33 @@ describe("Devin isolated auth", () => {
     expect(auth.configured).toBe(true);
     expect(auth.fingerprint).not.toContain("private-fixture-token");
     expect(auth.environment).not.toHaveProperty("DEVIN_CREDENTIALS_FILE");
+  });
+
+  it("writes isolated Devin built-in tool and approval settings", async () => {
+    const root = await newRoot("windline-devin-tool-config-");
+    const dataDir = join(root, "plugin-data");
+    await resolveAuth(context(dataDir), { disabledTools: ["web_search"] });
+    const path = join(dataDir, "config", "devin", "config.json");
+    const saved = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    expect(saved.disabled_tools).toEqual(["web_search"]);
+    expect(saved.permissions).toEqual({ ask: ["read", "edit", "exec", "grep", "glob"] });
+    expect((await lstat(path)).mode & 0o777).toBe(0o600);
+  });
+
+  it("preserves unrelated Devin configuration while replacing managed policy atomically", async () => {
+    const root = await newRoot("windline-devin-merge-config-");
+    const dataDir = join(root, "plugin-data");
+    const dir = join(dataDir, "config", "devin");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, "config.json"), JSON.stringify({ theme_mode: "dark", permissions: { allow: ["read"], deny: ["exec"], ask: ["custom"] } }));
+    await resolveAuth(context(dataDir), { disabledTools: ["web_search"] });
+    const saved = JSON.parse(await readFile(join(dir, "config.json"), "utf8"));
+    expect(saved).toEqual({
+      theme_mode: "dark",
+      disabled_tools: ["web_search"],
+      permissions: { allow: ["read"], deny: ["exec"], ask: ["custom", "read", "edit", "exec", "grep", "glob"] },
+    });
+    expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
   it("rejects a symlink in the isolated XDG tree", async () => {

@@ -74,7 +74,7 @@ type AcpSessionResult = {
   configOptions: AcpConfigOption[];
 };
 type ModelCache = { fingerprint: string; expiresAt: number; models: ModelInfo[] };
-type NativeCall = { name: string; input: unknown };
+type NativeCall = { name: string; permissionRule?: string; input: unknown };
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* Consumer callbacks cannot change run settlement. */ }
@@ -378,10 +378,13 @@ export class DevinRuntime {
     if (config.sessionCacheTtlDays !== undefined && (!Number.isSafeInteger(config.sessionCacheTtlDays) || config.sessionCacheTtlDays < 1 || config.sessionCacheTtlDays > 365)) {
       throw new DevinError("invalid_request", "sessionCacheTtlDays must be between 1 and 365.");
     }
-    if (config.readOnlyTools !== undefined && (!Array.isArray(config.readOnlyTools) ||
-      config.readOnlyTools.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) ||
-      new Set(config.readOnlyTools).size !== config.readOnlyTools.length)) {
-      throw new DevinError("invalid_request", "readOnlyTools must contain unique exact tool names.");
+    for (const key of ["readOnlyTools", "disabledTools"] as const) {
+      const names = config[key];
+      if (names !== undefined && (!Array.isArray(names) ||
+        names.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) ||
+        new Set(names).size !== names.length)) {
+        throw new DevinError("invalid_request", `${key} must contain unique exact tool names.`);
+      }
     }
   }
 
@@ -403,6 +406,7 @@ export class DevinRuntime {
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
+    const disabledTools = new Set(this.config.disabledTools ?? []);
     return {
       provider: PROVIDER,
       label: "Devin CLI (ACP)",
@@ -412,7 +416,11 @@ export class DevinRuntime {
       supportsImages: true,
       canDisableNativeTools: false,
       nativeToolsDisabled: false,
-      unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({ name, canDisable: false, enabledByDefault: true })),
+      unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({
+        name,
+        canDisable: true,
+        enabledByDefault: !disabledTools.has(name),
+      })),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
     };
@@ -562,6 +570,7 @@ export class DevinRuntime {
     let replayingLoad = false;
     const mcpCalls = new Map<string, string>();
     const nativeCalls = new Map<string, NativeCall>();
+    const nativePermissionDecisions = new Set<string>();
     const compactions: Array<{ owner: "harness"; provider: string; coversThroughMessageId: string; summary?: string | null; usage?: TokenUsage }> = [];
     const compactionSummaries = new Map<string, string>();
     const emittedCompactions = new Set<string>();
@@ -660,9 +669,14 @@ export class DevinRuntime {
           return;
         }
         if (!callId) return;
-        const name = asString(update.name) ?? toolName ?? asString(update.title) ?? "unknown";
+        const nativeName = toolName ?? asString(update.name);
+        const name = nativeName ?? asString(update.title) ?? "unknown";
         const input = toolInput(update);
-        nativeCalls.set(callId, { name, input });
+        const isMcp = meta["cognition.ai/eventType"] === "mcp_tool_call" ||
+          [nativeName, update.name, meta["cognition.ai/toolName"]].some(
+            (value) => typeof value === "string" && value.startsWith("mcp__windline__"),
+          );
+        nativeCalls.set(callId, { name, permissionRule: isMcp ? undefined : nativeName, input });
         publish({ type: "tool_call_start", callId, name, input, mediation: "native" });
         return;
       }
@@ -699,7 +713,7 @@ export class DevinRuntime {
       }
     };
 
-    const requestPermission: AcpRequestHandler = (method, params) => {
+    const requestPermission: AcpRequestHandler = async (method, params) => {
       if (method !== "session/request_permission" || !promptActive || !sessionId || params.sessionId !== sessionId) {
         return permissionResponse(params, false);
       }
@@ -707,10 +721,28 @@ export class DevinRuntime {
       const callId = asString(toolCall.toolCallId);
       const meta = metadata(toolCall);
       const rule = asString(meta["cognition.ai/permissionRule"]);
-      if (callId && rule && mcpCalls.has(callId) && mcpCalls.get(callId) === rule) {
-        return permissionResponse(params, true);
+      if (!callId || !rule || controller.signal.aborted || this.closed) return permissionResponse(params, false);
+      if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
+      const nativeCall = nativeCalls.get(callId);
+      if (!nativeCall?.permissionRule || this.config.disabledTools?.includes(nativeCall.permissionRule) ||
+        rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
+        return permissionResponse(params, false);
       }
-      return permissionResponse(params, false);
+      // Reserve the call before awaiting user input so duplicate/concurrent ACP
+      // prompts cannot obtain multiple decisions for one native operation.
+      nativePermissionDecisions.add(callId);
+      let approved = false;
+      try {
+        approved = await options.requestApproval({
+          prompt: `Devin requests permission to use ${nativeCall.name}. Input: ${JSON.stringify(nativeCall.input)}`,
+          toolCallId: callId,
+          metadata: { provider: PROVIDER, toolName: nativeCall.name, permissionRule: rule },
+        }, controller.signal);
+      } catch {
+        approved = false;
+      }
+      if (controller.signal.aborted || this.closed || !promptActive || nativeCalls.get(callId) !== nativeCall) approved = false;
+      return permissionResponse(params, approved === true);
     };
 
     try {
@@ -750,7 +782,7 @@ export class DevinRuntime {
 
       transport = this.dependencies.transportFactory({
         executable: auth.executable,
-        args: ["acp", "--process-model", "in-process", "--model", resolvedModel.id],
+        args: ["--permission-mode", "normal", "acp", "--process-model", "in-process", "--model", resolvedModel.id],
         cwd: auth.cwd,
         env: auth.environment,
         onNotification: handleNotification,

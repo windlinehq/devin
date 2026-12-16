@@ -112,7 +112,7 @@ async function createLiveHome(includeWeatherTool: boolean): Promise<LiveHome> {
   return { root, home, workspace, pluginDataDir, toolLog };
 }
 
-function runCoreCli(env: LiveHome, args: string[], input = "", timeoutMs = cliTimeoutMs): Promise<CliResult> {
+function runCoreCli(env: LiveHome, args: string[], input: string | { approveWeather: true }, timeoutMs = cliTimeoutMs): Promise<CliResult> {
   return new Promise((resolveResult) => {
     const child = spawn(process.execPath, [coreCli, ...args], {
       cwd: agentRepo,
@@ -144,14 +144,20 @@ function runCoreCli(env: LiveHome, args: string[], input = "", timeoutMs = cliTi
       }
     }, timeoutMs);
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+      if (typeof input === "string" || child.stdin.writableEnded || !stderr.endsWith("Approve? [y/N] ")) return;
+      const weather = /^Allow live-tools\/get_weather\?\n[^\n]+\nApprove\? \[y\/N\] $/.exec(stderr);
+      if (weather) stderr = "";
+      child.stdin.end(weather ? "yes\n" : "no\n");
+    });
     child.once("error", () => finish(null));
     child.once("close", (code) => finish(code));
-    child.stdin.end(input);
+    if (typeof input === "string") child.stdin.end(input);
   });
 }
 
-async function runCliOk(env: LiveHome, args: string[], input = ""): Promise<CliResult> {
+async function runCliOk(env: LiveHome, args: string[], input: string | { approveWeather: true } = ""): Promise<CliResult> {
   const result = await runCoreCli(env, args, input);
   const stderr = result.stderr.trim();
   const stderrCategory = stderr.length === 0 ? "empty"
@@ -349,7 +355,7 @@ test.skipIf(!liveRequested || !toolsRequested)("invokes the isolated Windline ge
       "plugin", "agent", "session", "send", sessionId,
       "Use windline MCP get_weather exactly once with city Paris country FR, report the fixture temperature. Do not use any other sources or tools.",
       "--json",
-    ])).stdout);
+    ], { approveWeather: true })).stdout);
     if (output.outcome !== "completed" || !expectedWeatherTemperature.test(output.text ?? "")) {
       throw new Error("Devin did not report the weather fixture result.");
     }

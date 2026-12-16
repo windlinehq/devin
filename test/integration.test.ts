@@ -269,7 +269,7 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
     });
     expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual(nativeNames);
     expect(capabilities.unmediatedNativeTools.every((tool: { canDisable: boolean; enabledByDefault: boolean }) =>
-      tool.canDisable === false && tool.enabledByDefault === true)).toBe(true);
+      tool.canDisable === true && tool.enabledByDefault === true)).toBe(true);
 
     const models = JSON.parse((await runCliOk(env, ["plugin", "devin", "models", "--json"])).stdout) as Array<Record<string, unknown>>;
     expect(models).toContainEqual(expect.objectContaining({
@@ -308,9 +308,13 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
 
     const recallMarker = (JSON.parse(await readFile(env.scenarioPath, "utf8")) as { recallMarker: string }).recallMarker;
     const firstPrompt = `Use the Windline get_weather tool for Paris, FR. WINDLINE_OFFLINE_WEATHER_CALL. Remember this exact identifier for my next message: ${recallMarker}. Reply with only ACK.`;
-    const first = JSON.parse((await runCliOk(env, [
+    const sent = await runCliOk(env, [
       "plugin", "agent", "session", "send", session.id, firstPrompt, "--json",
-    ])).stdout) as Record<string, unknown>;
+    ], "yes\nno\nyes\n");
+    expect(sent.stderr).toContain("fixture.txt");
+    expect(sent.stderr).toContain("other.txt");
+    expect(sent.stderr).toContain("offline-tools/get_weather");
+    const first = JSON.parse(sent.stdout) as Record<string, unknown>;
     expect(first).toMatchObject({ sessionId: session.id, outcome: "completed", text: "ACK" });
 
     const secondPrompt = "WINDLINE_OFFLINE_RECALL: What exact identifier did I ask you to remember? Reply with only that identifier.";
@@ -322,14 +326,14 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
 
     const records = await readRecords(env.tracePath);
     const launches = records.filter((record) => record.type === "launch");
-    const acpLaunches = launches.filter((record) => record.args[0] === "acp");
+    const acpLaunches = launches.filter((record) => record.args.includes("acp"));
     expect(acpLaunches).toHaveLength(2);
     for (const launch of acpLaunches) {
       expect(launch.args).toContain("--process-model");
       expect(launch.args).toContain("in-process");
       expect(launch.args).toContain("--model");
       expect(launch.args).toContain("swe-2-1-low");
-      expect(launch.args.some((arg: string) => /^--(?:permission-)?mode(?:=|$)/.test(arg))).toBe(false);
+      expect(launch.args.slice(0, 3)).toEqual(["--permission-mode", "normal", "acp"]);
       expect(launch.env.modeEnvNames).toEqual([]);
       expect(launch.env).toMatchObject({
         home: join(env.pluginDataDir, "home"),
@@ -341,7 +345,7 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
         credentialsMode: 0o600,
       });
     }
-    const cliLaunches = launches.filter((record) => record.args[0] !== "acp");
+    const cliLaunches = launches.filter((record) => !record.args.includes("acp"));
     expect(cliLaunches.some((record) => record.args.slice(0, 2).join(" ") === "auth status")).toBe(true);
     expect(cliLaunches.some((record) => record.args.slice(0, 2).join(" ") === "models list")).toBe(true);
     expect(launches.every((record) =>
@@ -390,6 +394,9 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       .every((record) => record.message.params.configId !== "mode")).toBe(true);
     const config = await readFile(join(env.home, "config.toml"), "utf8");
     expect(config).not.toMatch(/^\s*(?:readOnlyTools|mode)\s*=/m);
+    const devinConfig = JSON.parse(await readFile(join(env.pluginDataDir, "config", "devin", "config.json"), "utf8"));
+    expect(devinConfig.disabled_tools).toEqual([]);
+    expect(devinConfig.permissions.ask).toEqual(["read", "edit", "exec", "grep", "glob"]);
 
     const prompts = records.filter((record) => record.type === "prompt");
     expect(prompts).toHaveLength(2);
@@ -409,14 +416,16 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       toolCallId: "mcp_call_tool:0#offline-42",
     });
     const permissionCalls = records.filter((record) => record.type === "acp" && record.direction === "client" && record.message.method === "session/request_permission");
-    expect(permissionCalls).toHaveLength(3);
+    expect(permissionCalls).toHaveLength(4);
     expect(permissionCalls.map((record) => record.message.params.toolCall.toolCallId)).toEqual([
       "mcp_call_tool:0#offline-denied",
+      "read:fixture.txt",
+      "read:other.txt",
       "mcp_call_tool:0#offline-42",
-      "read:offline-denied",
     ]);
-    expect(permissionCalls[1]?.message.params.toolCall._meta["cognition.ai/permissionRule"]).toBe("mcp__windline__get_weather");
-    expect(records.find((record) => record.type === "native-permission-check")).toMatchObject({ deniedOption: "reject-native" });
+    expect(permissionCalls[3]?.message.params.toolCall._meta["cognition.ai/permissionRule"]).toBe("mcp__windline__get_weather");
+    expect(records.filter((record) => record.type === "native-permission-check").map((record) => record.selected))
+      .toEqual(["allow-native", "reject-native"]);
     const updates = records.filter((record) => record.type === "acp" && record.direction === "client" && record.message.method === "session/update");
     const discovery = updates.find((record) => record.message.params.update?._meta?.["cognition.ai/inferenceToolName"] === "mcp_list_tools");
     expect(discovery?.message.params.update.rawInput).toEqual({ server_name: "windline" });

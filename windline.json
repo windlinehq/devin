@@ -9,6 +9,12 @@
     "properties": {
       "devinPath": { "type": "string", "minLength": 1 },
       "allowNativeTools": { "type": "boolean" },
+      "disabledTools": {
+        "description": "Exact Devin built-in tool names to disable in the isolated Devin profile.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+      },
       "readOnlyTools": {
         "description": "Optional exact-name allowlist. When omitted, all supplied Windline tools are exposed. When present, only listed tools are exposed and marked read-only.",
         "type": "array",

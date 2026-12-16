@@ -309,7 +309,7 @@ describe("Devin ACP inference runtime", () => {
       cacheReadTokens: 8_448,
       contextTokens: 99,
     });
-    expect(fixture.options[0]?.args).toEqual(["acp", "--process-model", "in-process", "--model", "swe-2-1-low"]);
+    expect(fixture.options[0]?.args).toEqual(["--permission-mode", "normal", "acp", "--process-model", "in-process", "--model", "swe-2-1-low"]);
     expect(fixture.options[0]?.cwd).toBe(fixture.isolatedCwd);
     expect(fixture.options[0]?.env).toEqual({ DEVIN_PRIVATE_HOME: join(fixture.root, "auth-home") });
     expect(fixture.transport.requests.find((item) => item.method === "initialize")?.params.clientCapabilities).toMatchObject({ session: { compaction: {} } });
@@ -333,6 +333,7 @@ describe("Devin ACP inference runtime", () => {
   });
 
   it("suppresses load replay, allows only correlated Windline MCP calls, and reports other native calls", async () => {
+    const approvals: Array<{ prompt: string; toolCallId?: string; metadata?: Record<string, unknown> }> = [];
     const fixture = await makeFixture({ allowNativeTools: true, readOnlyTools: ["get_weather"] }, {
       resume: "native-existing",
       prompt: async (transport, sessionId) => {
@@ -370,12 +371,18 @@ describe("Devin ACP inference runtime", () => {
           rawInput: { path: "sample.txt" },
           _meta: { "cognition.ai/inferenceToolName": "read" },
         });
-        const nativeDenied = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
+        const nativeApproved = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
           sessionId,
           toolCall: { toolCallId: "native-read#2", _meta: { "cognition.ai/permissionRule": "read" } },
           options: [{ optionId: "allow-native", kind: "allow_once" }, { optionId: "reject-native", kind: "reject_once" }, { optionId: "reject-always", kind: "reject_always" }],
         }) as AcpRecord;
-        transport.permissionAnswers.push(nativeDenied);
+        transport.permissionAnswers.push(nativeApproved);
+        const repeatedNativePrompt = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "native-read#2", _meta: { "cognition.ai/permissionRule": "read" } },
+          options: [{ optionId: "allow-native-again", kind: "allow_once" }, { optionId: "reject-native-again", kind: "reject_once" }],
+        }) as AcpRecord;
+        expect(repeatedNativePrompt).toEqual({ outcome: { outcome: "selected", optionId: "reject-native-again" } });
         update(transport, sessionId, {
           sessionUpdate: "tool_call_update",
           toolCallId: "native-read#2",
@@ -423,6 +430,7 @@ describe("Devin ACP inference runtime", () => {
       messages: undefined,
     }), {
       tools: weatherTools(),
+      requestApproval: async (request) => { approvals.push(request); return true; },
       onEvent: (event) => events.push(event),
     });
 
@@ -430,8 +438,13 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.transport.requests.some((item) => item.method === "session/load")).toBe(true);
     expect(result.text).not.toContain("replayed");
     expect(fixture.transport.permissionAnswers[0]).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
-    expect(fixture.transport.permissionAnswers[1]).toEqual({ outcome: { outcome: "selected", optionId: "reject-native" } });
+    expect(fixture.transport.permissionAnswers[1]).toEqual({ outcome: { outcome: "selected", optionId: "allow-native" } });
     expect(fixture.transport.permissionAnswers[2]).toEqual({ outcome: { outcome: "selected", optionId: "reject-unknown" } });
+    expect(approvals).toEqual([{
+      prompt: 'Devin requests permission to use read. Input: {"path":"sample.txt"}',
+      toolCallId: "native-read#2",
+      metadata: { provider: "windline-devin", toolName: "read", permissionRule: "read" },
+    }]);
     expect(fixture.transport.configOptions.find((item) => item.id === "mode")?.currentValue).toBe("accept-edits");
     expect(fixture.transport.requests.filter((item) => item.method === "session/set_config_option").some((item) => item.params.configId === "mode")).toBe(false);
     expect(events.some((event) => event.type === "tool_call_start" && event.callId === "mcp_call_tool:0#abc")).toBe(false);
@@ -505,6 +518,34 @@ describe("Devin ACP inference runtime", () => {
     const grantResult = await noGrant.runtime.scope().run({ caller: "plugin:test" }, userRequest());
     expect(grantResult.error?.code).toBe("permission_denied");
     expect(noGrant.options).toHaveLength(0);
+  });
+
+  it("denies disabled native tools before asking the run approval callback", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true, disabledTools: ["read"] }, {
+      prompt: async (transport, sessionId) => {
+        update(transport, sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "native-read-disabled",
+          rawInput: { path: "private.txt" },
+          _meta: { "cognition.ai/inferenceToolName": "read" },
+        });
+        const response = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "native-read-disabled", _meta: { "cognition.ai/permissionRule": "read" } },
+          options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
+        }) as AcpRecord;
+        transport.permissionAnswers.push(response);
+        return { stopReason: "end_turn" };
+      },
+    });
+    let approvalCount = 0;
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
+      requestApproval: async () => { approvalCount += 1; return true; },
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(approvalCount).toBe(0);
+    expect(fixture.transport.permissionAnswers[0]).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
   });
 
   it("hides tools missing from the operator allowlist without rejecting the turn", async () => {

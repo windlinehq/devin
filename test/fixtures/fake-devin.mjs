@@ -103,7 +103,7 @@ if (args[0] === "models" && args[1] === "list") {
   process.exit(0);
 }
 
-if (args[0] === "acp") {
+if (args.includes("acp")) {
   await runAcp(readScenario());
   process.exit(0);
 }
@@ -267,6 +267,37 @@ async function runAcp(scenario) {
     });
     const deniedOption = denied?.outcome?.optionId ?? denied?.outcome?.outcome;
 
+    for (const [path, expected] of [["fixture.txt", "allow-native"], ["other.txt", "reject-native"]]) {
+      const nativeCallId = "read:" + path;
+      await emitUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: nativeCallId,
+        title: "Read a file",
+        rawInput: { path },
+        _meta: { "cognition.ai/inferenceToolName": "read" },
+      });
+      const reply = await clientRequest("session/request_permission", {
+        sessionId,
+        toolCall: {
+          toolCallId: nativeCallId,
+          _meta: { "cognition.ai/permissionRule": "read" },
+        },
+        options: [
+          { optionId: "allow-native", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-native", name: "Reject", kind: "reject_once" },
+        ],
+      });
+      const selected = reply?.outcome?.optionId;
+      if (selected !== expected) throw new Error("Unexpected native read decision for " + path);
+      await emitUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: nativeCallId,
+        status: selected === "allow-native" ? "completed" : "failed",
+        content: [{ type: "content", content: [{ type: "text", text: selected }] }],
+      });
+      record({ type: "native-permission-check", selected, toolCallId: nativeCallId });
+    }
+
     const allowed = await clientRequest("session/request_permission", {
       sessionId,
       toolCall: {
@@ -280,35 +311,6 @@ async function runAcp(scenario) {
     });
     const allowedOption = allowed?.outcome?.optionId ?? allowed?.outcome?.outcome;
     if (allowedOption !== "allow_once") throw new Error("Windline did not select the one-time approval for the allowlisted MCP call.");
-
-    const nativeCallId = "read:offline-denied";
-    await emitUpdate({
-      sessionUpdate: "tool_call",
-      toolCallId: nativeCallId,
-      title: "Read a file",
-      rawInput: { path: "fixture.txt" },
-      _meta: { "cognition.ai/inferenceToolName": "read" },
-    });
-    const nativeDenied = await clientRequest("session/request_permission", {
-      sessionId,
-      toolCall: {
-        toolCallId: nativeCallId,
-        _meta: { "cognition.ai/permissionRule": "read" },
-      },
-      options: [
-        { optionId: "allow-native", name: "Allow once", kind: "allow_once" },
-        { optionId: "reject-native", name: "Reject", kind: "reject_once" },
-      ],
-    });
-    const nativeDeniedOption = nativeDenied?.outcome?.optionId ?? nativeDenied?.outcome?.outcome;
-    if (nativeDeniedOption !== "reject-native") throw new Error("Windline did not deny the native read prompt.");
-    await emitUpdate({
-      sessionUpdate: "tool_call_update",
-      toolCallId: nativeCallId,
-      status: "failed",
-      content: [{ type: "content", content: [{ type: "text", text: "denied" }] }],
-    });
-    record({ type: "native-permission-check", deniedOption: nativeDeniedOption, toolCallId: nativeCallId });
 
     const result = await mcpCall("tools/call", {
       name,

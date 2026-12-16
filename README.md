@@ -29,7 +29,9 @@ Set `[windline-devin]` in `$WINDLINE_HOME/config.toml`:
 [windline-devin]
 # Optional executable path. By default, the provider runs `devin` from PATH.
 # devinPath = "/path/to/devin"
+# Set this to true only after granting native tool access.
 allowNativeTools = false
+# disabledTools = ["webfetch", "web_search"]
 # handoffTokenCap = 16000
 # sessionCacheTtlDays = 30
 ```
@@ -59,20 +61,22 @@ bun ../core/bin/windline.ts plugin devin models --json
 
 ## Native tool permissions
 
-Devin's ACP server does not offer a way to disable all native tools. The provider reports the observed active native tool set, even when native tools have not been approved for a Windline request. Core Agent therefore requires all of these settings and grants before it will start a turn:
+Set `disabledTools` in `[windline-devin]` to exclude Devin built-ins by exact name. The adapter writes these names to `disabled_tools` in its isolated Devin profile. It starts ACP with `--permission-mode normal` and sets Devin's documented `read`, `edit`, `exec`, `grep`, and `glob` rules to ask. Agent receives native approval requests through ACP. Other operations may proceed without an ACP prompt under Devin's normal policy.
+
+Core Agent still requires all of these settings and grants before it will start a turn:
 
 - `[windline-agent] allowUnmediatedNativeTools = true`
 - `[windline-devin] allowNativeTools = true`
 - `inference.native_tools.use` for the Core `root` user and the `plugin:windline-agent` service user
 - A run request with `allowNativeTools = true`; Core Agent supplies this after its own checks
 
-The active native tool names observed in a Devin Code session are `add_workspace_directory`, `edit`, `exec`, `find_file_by_name`, `get_output`, `grep`, `kill_shell`, `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `notebook_edit`, `notebook_read`, `read`, `read_page_content`, `read_subagent`, `request_scope`, `run_subagent`, `skill`, `todo_write`, `web_search`, `webfetch`, `write`, and `write_to_process`. Tool availability can vary with Devin CLI releases.
+The active native tool names observed in a Devin Code session are `add_workspace_directory`, `edit`, `exec`, `find_file_by_name`, `get_output`, `grep`, `kill_shell`, `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `notebook_edit`, `notebook_read`, `read`, `read_page_content`, `read_subagent`, `request_scope`, `run_subagent`, `skill`, `todo_write`, `web_search`, `webfetch`, `write`, and `write_to_process`. Tool availability can vary with Devin CLI releases. `disabledTools` accepts exact names. Unknown names may have no effect in a future or older CLI version.
 
-The adapter does not set a Devin mode. A live session with no mode override stored `accept-edits`, Devin Code's default. In this mode Devin may apply native file edits in its private working directory without asking for approval. Mode is not an operating-system sandbox or a filesystem or network boundary. Devin runs from a private scratch workspace under the plugin data directory rather than the Agent project's working directory. The adapter does not copy project files into that scratch directory.
+Devin runs in a private scratch workspace under the plugin data directory. The adapter does not copy project files into that directory. Devin's permission mode does not provide filesystem or network isolation.
 
 Windline `tools@1` tools use a separate local HTTP MCP server. By default, Devin receives the tool set exposed to the inference run, with no `annotations.readOnlyHint` added. The optional `readOnlyTools` setting preserves the earlier restricted behavior: when present, only the exact listed names are exposed and marked with `readOnlyHint = true`; an empty list exposes no tools. Use it when an operator needs to narrow the tool set. It has no wildcard support. Validate config with `bun ../core/bin/windline.ts config validate` before starting an Agent session.
 
-The adapter gives Devin a temporary bearer token for the local MCP server and only approves calls whose ACP permission metadata matches a configured tool for the current Windline run. Those calls are bridged to the corresponding `tools@1` provider and retain Windline's tool permissions and records.
+The adapter gives Devin a temporary bearer token for the local MCP server and automatically handles ACP permission requests that match configured Windline tools. The actual `tools@1` dispatch then goes through Agent's approval interaction. Native Devin operations are routed to Agent approval from their ACP permission prompts. Each native tool call can receive one decision. Missing callbacks, disabled tool names, mismatched metadata, callback errors, and cancellation deny the operation. The callback's `prompt` includes the native tool name and input.
 
 ## Agent CLI example
 
@@ -144,7 +148,7 @@ bun test
 bun run typecheck
 ```
 
-The offline integration test uses a fake `devin` executable but starts Core and runs its Agent CLI project, session, send, and resume commands in separate processes. The fake speaks ACP v1, exercises session creation and load, verifies the default mode is left untouched and the Low model and effort are selected, and makes an actual HTTP MCP `tools/call` request to the provider's local server using an ordinary unannotated tool. It checks that unrelated and native permission prompts are denied, only the new prompt is sent on resume, and the native session id stays the same. No Devin account or network access is needed.
+The offline integration test uses a fake `devin` executable but starts Core and runs its Agent CLI project, session, send, and resume commands in separate processes. The fake speaks ACP v1, exercises session creation and load, checks normal permission mode and the Low model and effort, and makes an actual HTTP MCP `tools/call` request to the provider's local server using an ordinary unannotated tool. It checks that unrelated requests are denied, the CLI can approve one native read and decline the next, only the new prompt is sent on resume, and the native session id stays the same. No Devin account or network access is needed.
 
 ## Optional live smoke tests
 

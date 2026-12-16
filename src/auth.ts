@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { PluginContext } from "@windline/sdk";
 import { DevinError } from "./errors.js";
@@ -8,6 +9,7 @@ import { DevinError } from "./errors.js";
 export type DevinConfig = {
   devinPath?: string;
   allowNativeTools?: boolean;
+  disabledTools?: string[];
   readOnlyTools?: string[];
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
@@ -136,6 +138,52 @@ async function prepareDirectories(context: PluginContext) {
   return { root, physicalRoot, appData, cwd, environment };
 }
 
+async function configureAgent(context: PluginContext, physicalRoot: string, disabledTools: readonly string[] = []): Promise<void> {
+  const devinConfigDir = join(resolve(context.dataDir), "config", "devin");
+  const configPath = join(devinConfigDir, "config.json");
+  let temporaryPath: string | undefined;
+  let fileHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await ensureDirectory(devinConfigDir, physicalRoot);
+    let existing: Record<string, unknown> = {};
+    try {
+      const stat = await lstat(configPath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw privateDirectoryError();
+      if ((stat.mode & 0o077) !== 0) await chmod(configPath, 0o600);
+      const parsed: unknown = JSON.parse(await readFile(configPath, "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw privateDirectoryError();
+      existing = parsed as Record<string, unknown>;
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
+    const oldPermissions = typeof existing.permissions === "object" && existing.permissions !== null && !Array.isArray(existing.permissions)
+      ? existing.permissions as Record<string, unknown>
+      : {};
+    const oldAsk = Array.isArray(oldPermissions.ask) ? oldPermissions.ask.filter((rule): rule is string => typeof rule === "string") : [];
+    const config = {
+      ...existing,
+      disabled_tools: [...disabledTools],
+      // Devin's normal permission mode emits ACP permission requests for
+      // operations that need approval. Ask explicitly for the documented
+      // built-in tool classes that otherwise run without prompting.
+      permissions: { ...oldPermissions, ask: [...new Set([...oldAsk, "read", "edit", "exec", "grep", "glob"])] },
+    };
+    temporaryPath = join(devinConfigDir, `.config-${randomBytes(12).toString("hex")}.tmp`);
+    fileHandle = await open(temporaryPath, "wx", 0o600);
+    await fileHandle.writeFile(`${JSON.stringify(config, null, 2)}\n`, "utf8");
+    await fileHandle.sync();
+    await fileHandle.close();
+    fileHandle = undefined;
+    await rename(temporaryPath, configPath);
+    temporaryPath = undefined;
+  } catch {
+    throw new DevinError("provider_unavailable", "Could not write Devin's isolated tool and permission configuration.", true);
+  } finally {
+    await fileHandle?.close().catch(() => undefined);
+    if (temporaryPath) await unlink(temporaryPath).catch(() => undefined);
+  }
+}
+
 async function configuredCredential(appData: string): Promise<{ configured: boolean; digest: string }> {
   const path = join(appData, "credentials.toml");
   let stat;
@@ -160,6 +208,7 @@ async function configuredCredential(appData: string): Promise<{ configured: bool
 /** Build the only environment Devin subprocesses receive. Host auth, flags, config, and project state are omitted. */
 export async function resolveAuth(context: PluginContext, config: DevinConfig): Promise<AuthResolution> {
   const directories = await prepareDirectories(context);
+  await configureAgent(context, directories.physicalRoot, config.disabledTools);
   const credential = await configuredCredential(directories.appData);
   const executable = config.devinPath ?? "devin";
   if (!executable.trim() || /[\u0000-\u001f\u007f]/.test(executable)) {
