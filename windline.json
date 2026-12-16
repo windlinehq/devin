@@ -1,0 +1,18 @@
+{
+  "name": "windline-devin",
+  "shortname": "devin",
+  "entry": "src/index.ts",
+  "provides": ["inference@1"],
+  "want": ["secret@1"],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "devinPath": { "type": "string", "minLength": 1 },
+      "allowNativeTools": { "type": "boolean" },
+      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
+      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 }
+    },
+    "additionalProperties": false
+  }
+}
