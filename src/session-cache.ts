@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { CompactionReport, ContextHandoff, HandoffEntry } from "@windline/sdk";
 
 export const DEVIN_PROVIDER = "windline-devin";
+const SESSION_COMPATIBILITY_VERSION = "devin-default-mode-v1";
 const DEFAULT_TTL_DAYS = 30;
 const MAX_TTL_DAYS = 365;
 const MAX_RECORD_BYTES = 16 * 1024 * 1024;
@@ -156,6 +157,7 @@ export function compatibilityKey(args: {
 }): string {
   return hash(stableJson({
     provider: DEVIN_PROVIDER,
+    sessionCompatibilityVersion: SESSION_COMPATIBILITY_VERSION,
     model: args.model,
     cwd: args.cwd,
     authKey: hash(args.authKey),

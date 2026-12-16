@@ -21,12 +21,13 @@ type Scenario = {
   mismatchModelOption?: boolean;
   allowCurrentModelOption?: boolean;
   noSpeedOption?: boolean;
+  noModeOption?: boolean;
   hangPrompt?: boolean;
   prompt?: (transport: FakeAcp, sessionId: string) => Promise<AcpRecord>;
 };
 
-const baseConfigOptions = (mismatchModelOption = false, noSpeedOption = false): AcpRecord[] => [
-  { id: "mode", category: "mode", currentValue: "accept-edits", options: ["ask", "accept-edits"] },
+const baseConfigOptions = (mismatchModelOption = false, noSpeedOption = false, noModeOption = false): AcpRecord[] => [
+  ...(!noModeOption ? [{ id: "mode", category: "mode", currentValue: "accept-edits", options: ["ask", "accept-edits"] }] : []),
   {
     id: "model",
     category: "model",
@@ -51,7 +52,7 @@ class FakeAcp implements DevinSessionTransport {
   constructor(options: AcpTransportOptions, scenario: Scenario) {
     this.options = options;
     this.scenario = scenario;
-    this.configOptions = baseConfigOptions(scenario.mismatchModelOption, scenario.noSpeedOption);
+    this.configOptions = baseConfigOptions(scenario.mismatchModelOption, scenario.noSpeedOption, scenario.noModeOption);
   }
 
   notify(method: string, params: AcpRecord = {}): void {
@@ -318,11 +319,12 @@ describe("Devin ACP inference runtime", () => {
 
     const setCalls = fixture.transport.requests.filter((item) => item.method === "session/set_config_option");
     expect(setCalls.map((item) => [item.params.configId, item.params.value])).toEqual([
-      ["mode", "ask"],
       ["model", "swe-2-1-medium"],
       ["thought_level", "low"],
       ["speed", "standard"],
     ]);
+    expect(fixture.transport.configOptions.find((item) => item.id === "mode")?.currentValue).toBe("accept-edits");
+    expect(fixture.transport.requests.find((item) => item.method === "session/new")?.params).not.toHaveProperty("mode");
     const prompt = fixture.transport.requests.find((item) => item.method === "session/prompt");
     expect(prompt?.params.prompt).toEqual([{ type: "text", text: "User message:\n/context" }]);
     expect(fixture.commits).toEqual([{ id: "native-new", contextTokens: 99 }]);
@@ -430,6 +432,8 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.transport.permissionAnswers[0]).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
     expect(fixture.transport.permissionAnswers[1]).toEqual({ outcome: { outcome: "selected", optionId: "reject-native" } });
     expect(fixture.transport.permissionAnswers[2]).toEqual({ outcome: { outcome: "selected", optionId: "reject-unknown" } });
+    expect(fixture.transport.configOptions.find((item) => item.id === "mode")?.currentValue).toBe("accept-edits");
+    expect(fixture.transport.requests.filter((item) => item.method === "session/set_config_option").some((item) => item.params.configId === "mode")).toBe(false);
     expect(events.some((event) => event.type === "tool_call_start" && event.callId === "mcp_call_tool:0#abc")).toBe(false);
     expect(events.some((event) => event.type === "tool_call_start" && event.callId === "native-list#1" && event.mediation === "native")).toBe(true);
     expect(events.some((event) => event.type === "tool_call_start" && event.callId === "unknown-mcp#3" && event.mediation === "native")).toBe(true);
@@ -477,6 +481,15 @@ describe("Devin ACP inference runtime", () => {
     expect(setCalls.some((item) => item.params.configId === "speed")).toBe(false);
   });
 
+  it("does not require or change an ACP mode option", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true }, { noModeOption: true });
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }));
+
+    expect(result.reason).toBe("stop");
+    expect(fixture.transport.configOptions.some((item) => item.id === "mode")).toBe(false);
+    expect(fixture.transport.requests.filter((item) => item.method === "session/set_config_option").some((item) => item.params.configId === "mode")).toBe(false);
+  });
+
   it("requires native-tool config, request opt-in, and core grant before launching Devin", async () => {
     const notConfigured = await makeFixture({ allowNativeTools: false });
     const configuredResult = await notConfigured.runtime.scope().run({ caller: "plugin:test" }, userRequest());
@@ -505,6 +518,50 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.bridgeToolNames).toHaveLength(0);
     expect(fixture.bridgeCloses[0]).toBe(0);
     expect(fixture.preparedToolNames[0]).toEqual([]);
+  });
+
+  it("exposes every Windline tool when readOnlyTools is not configured", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true });
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
+      tools: weatherTools(),
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
+    expect(fixture.bridgeAllowlists).toEqual([undefined]);
+    expect(fixture.preparedToolNames).toEqual([["get_weather"]]);
+    expect(fixture.transport.requests.find((item) => item.method === "session/new")?.params.mcpServers).toHaveLength(1);
+  });
+
+  it("reports Devin native tools in the verified default order", async () => {
+    const fixture = await makeFixture();
+    const capabilities = await fixture.runtime.scope().getCapabilities({ caller: "plugin:test" });
+    expect(capabilities.unmediatedNativeTools.map((tool) => tool.name)).toEqual([
+      "add_workspace_directory",
+      "edit",
+      "exec",
+      "find_file_by_name",
+      "get_output",
+      "grep",
+      "kill_shell",
+      "mcp_call_tool",
+      "mcp_list_servers",
+      "mcp_list_tools",
+      "mcp_read_resource",
+      "notebook_edit",
+      "notebook_read",
+      "read",
+      "read_page_content",
+      "read_subagent",
+      "request_scope",
+      "run_subagent",
+      "skill",
+      "todo_write",
+      "web_search",
+      "webfetch",
+      "write",
+      "write_to_process",
+    ]);
   });
 
   it("still validates the full tool registry when every tool is hidden", async () => {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ContextHandoff, HandoffEntry, InferenceRunRequest } from "@windline/sdk";
+import { WINDLINE_SYSTEM_INSTRUCTIONS } from "../src/handoff.js";
 import { SessionCache, canResume, compatibilityKey, prepareTurn, type SessionRecord } from "../src/session.js";
 
 const roots: string[] = [];
@@ -75,6 +76,34 @@ function baseRecord(nativeSessionId = "opaque ACP/session id", overrides: Partia
   };
 }
 
+function legacyCompatibilityKey(args: {
+  model: string;
+  cwd: string;
+  authKey: string;
+  systemPromptHash: string;
+  tools: unknown;
+  allowNativeTools: boolean;
+}): string {
+  const hash = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+  const stableJson = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+    if (typeof value === "object" && value !== null) {
+      const record = value as Record<string, unknown>;
+      return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "null";
+  };
+  return hash(stableJson({
+    provider,
+    model: args.model,
+    cwd: args.cwd,
+    authKey: hash(args.authKey),
+    systemPromptHash: args.systemPromptHash,
+    tools: args.tools,
+    allowNativeTools: args.allowNativeTools,
+  }));
+}
+
 describe("Devin session cache", () => {
   test("stores an opaque ACP ID under a hashed Windline key and expires records by TTL", async () => {
     const root = await makeRoot();
@@ -136,6 +165,31 @@ describe("session compatibility", () => {
     expect(compatibilityKey({ ...base, cwd: "/workspace/other" })).not.toBe(original);
     expect(compatibilityKey({ ...base, systemPromptHash: "prompt-b" })).not.toBe(original);
     expect(compatibilityKey({ ...base, tools: [{ name: "lookup" }] })).not.toBe(original);
+  });
+
+  test("changes compatibility version so sessions pinned to the old ask mode are rebuilt", async () => {
+    const args = {
+      model: "swe-2-1-medium",
+      cwd,
+      authKey: "auth-a",
+      systemPromptHash: createHash("sha256").update([WINDLINE_SYSTEM_INSTRUCTIONS, "", ""].join("\u0000"), "utf8").digest("hex"),
+      tools: [],
+      allowNativeTools: false,
+    };
+    const priorCompatibility = legacyCompatibilityKey(args);
+    const root = await makeRoot();
+    const value = handoff([
+      entry("earlier", "user", "canonical history from before the mode change"),
+      entry("current", "user", "continue", { seq: 2 }),
+    ], "current", "run-new");
+    const cache = new SessionCache(root);
+    await cache.set(value.sessionId, baseRecord("ask-pinned-native-session", { compatibility: priorCompatibility }));
+
+    const prepared = await prepareTurn({ dataDir: root, cwd, authKey: "auth-a", req: request(value), opts: {} });
+    expect(prepared.resume).toBeUndefined();
+    expect(textContent(prepared.content)).toContain("canonical history from before the mode change");
+    expect(await cache.get(value.sessionId)).toBeUndefined();
+    await prepared.close();
   });
 });
 

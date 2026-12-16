@@ -15,7 +15,7 @@ afterEach(async () => {
 
 async function connectTools(
   specs: InferenceToolSpec[],
-  readOnlyTools: readonly string[],
+  readOnlyTools: readonly string[] | undefined,
   call: InferenceToolBridge["call"],
   signal = new AbortController().signal,
   events: InferenceStreamEvent[] = [],
@@ -135,6 +135,34 @@ describe("Windline Streamable HTTP tool bridge", () => {
     const hiddenCall = await client.callTool({ name: "read_data_extra", arguments: {} });
     expect(hiddenCall.isError).toBe(true);
     expect(dispatched).toEqual([]);
+  });
+
+  it("exposes every tool without read-only annotations when no allowlist is configured", async () => {
+    const specs: InferenceToolSpec[] = [
+      { name: "read_data", description: "Read data.", inputSchema: { type: "object", properties: {} } },
+      { name: "write_data", description: "Write data.", inputSchema: { type: "object", properties: {} } },
+    ];
+    const dispatched: string[] = [];
+    const { client } = await connectTools(specs, undefined, async (_callId, name) => {
+      dispatched.push(name);
+      return result;
+    });
+
+    const listed = await client.listTools();
+    expect(listed.tools.map((tool) => tool.name)).toEqual(["read_data", "write_data"]);
+    expect(listed.tools.every((tool) => tool.annotations === undefined)).toBe(true);
+    await client.callTool({ name: "write_data", arguments: {} });
+    expect(dispatched).toEqual(["write_data"]);
+  });
+
+  it("exposes no tools for an explicitly empty read-only allowlist", async () => {
+    const spec: InferenceToolSpec = {
+      name: "read_data",
+      description: "Read data.",
+      inputSchema: { type: "object", properties: {} },
+    };
+    const { client } = await connectTools([spec], [], async () => result);
+    expect((await client.listTools()).tools).toEqual([]);
   });
 
   it("requires the per-run bearer token and never returns it in an auth error", async () => {

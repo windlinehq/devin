@@ -36,19 +36,30 @@ const CANCEL_DRAIN_MS = 1_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
 const OBSERVED_NATIVE_TOOLS = [
+  "add_workspace_directory",
+  "edit",
+  "exec",
   "find_file_by_name",
   "get_output",
   "grep",
+  "kill_shell",
   "mcp_call_tool",
   "mcp_list_servers",
   "mcp_list_tools",
   "mcp_read_resource",
+  "notebook_edit",
   "notebook_read",
   "read",
   "read_page_content",
+  "read_subagent",
+  "request_scope",
+  "run_subagent",
+  "skill",
   "todo_write",
   "web_search",
   "webfetch",
+  "write",
+  "write_to_process",
 ] as const;
 
 type AcpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -465,19 +476,10 @@ export class DevinRuntime {
         : options;
       validateRequest(original, validatedOptions);
       const exposedToolSpecs = this.filterTools(registeredToolSpecs);
-      const exposedNames = new Set(exposedToolSpecs.map((spec) => spec.name));
-      const exposedToolBridge: InferenceToolBridge | undefined = options.tools
-        ? {
-            list: () => exposedToolSpecs,
-            call: async (callId, name, input, signal) => {
-              if (!exposedNames.has(name)) {
-                return { content: [{ type: "text", text: "Tool not found in the Devin read-only tool allowlist." }], isError: true, errorCode: "TOOL_NOT_FOUND" };
-              }
-              return options.tools!.call(callId, name, input, signal);
-            },
-          }
+      const exposedToolBridge: InferenceToolBridge | undefined = fullToolBridge
+        ? { list: () => exposedToolSpecs, call: fullToolBridge.call }
         : undefined;
-      const executionOptions: InferenceRunOptions = options.tools
+      const executionOptions: InferenceRunOptions = exposedToolBridge
         ? { ...options, tools: exposedToolBridge }
         : options;
       if (original.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
@@ -504,7 +506,7 @@ export class DevinRuntime {
           validateRequest(effective, validatedOptions);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs, fullToolBridge);
+          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs);
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -541,7 +543,6 @@ export class DevinRuntime {
     req: InferenceRunRequest,
     options: InferenceRunOptions,
     toolSpecs: InferenceToolSpec[],
-    completeBridge?: InferenceToolBridge,
   ): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.controllers.add(controller);
@@ -729,20 +730,17 @@ export class DevinRuntime {
       const effortUsed = isReasoningEffort(resolvedModel.thoughtLevel) ? resolvedModel.thoughtLevel : undefined;
       const effectiveRequest: InferenceRunRequest = { ...req, model: resolvedModel.id, workspaceDir: originalWorkspace };
 
-      const toolBridgeInput = completeBridge && toolSpecs.length > 0 ? completeBridge : undefined;
+      const toolBridgeInput = options.tools && toolSpecs.length > 0 ? options.tools : undefined;
       if (toolBridgeInput) {
         toolBridge = await this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, this.config.readOnlyTools);
       }
-      const sessionBridge = options.tools
-        ? { list: () => toolSpecs, call: options.tools.call.bind(options.tools) }
-        : undefined;
       prepared = await this.dependencies.prepareTurn({
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
         contextWindow: resolvedModel.contextWindow ?? model.contextWindow,
         authKey: auth.fingerprint,
         req: effectiveRequest,
-        opts: { ...options, signal: controller.signal, ...(sessionBridge ? { tools: sessionBridge } : {}) },
+        opts: { ...options, signal: controller.signal },
         config: {
           ...(this.config.handoffTokenCap === undefined ? {} : { handoffTokenCap: this.config.handoffTokenCap }),
           ...(this.config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: this.config.sessionCacheTtlDays }),
@@ -930,8 +928,6 @@ export class DevinRuntime {
       if (optionValue(option) !== expected) throw new DevinError("model_not_found", `Devin did not apply the requested ${category} value.`);
     };
 
-    // Devin's default accept-edits mode can run file changes without asking.
-    await apply("mode", "mode", "ask");
     const modelOption = optionByCategory(options, "model", "model");
     const currentModelValue = optionValue(modelOption);
     const selectedModelValue = currentModelValue && model.modelOptions.includes(currentModelValue)
@@ -952,7 +948,6 @@ export class DevinRuntime {
         applySpeed = true;
       }
     }
-    expectedOptions.push({ category: "mode", id: "mode", value: "ask" });
     expectedOptions.push({ category: "model", id: "model", value: selectedModelValue });
     if (model.thoughtLevel !== undefined) expectedOptions.push({ category: "thought_level", id: "thought_level", value: model.thoughtLevel });
     if (applySpeed) expectedOptions.push({ category: "speed", id: "speed", value: model.speed! });
@@ -980,7 +975,8 @@ export class DevinRuntime {
   }
 
   private filterTools(specs: InferenceToolSpec[]): InferenceToolSpec[] {
-    const allowlist = new Set(this.config.readOnlyTools ?? []);
+    if (this.config.readOnlyTools === undefined) return specs;
+    const allowlist = new Set(this.config.readOnlyTools);
     return specs.filter((spec) => allowlist.has(spec.name));
   }
 }

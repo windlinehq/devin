@@ -36,7 +36,7 @@ function compileValidator(schema: Record<string, unknown>): Validator {
   }
 }
 
-function snapshotTools(bridge: InferenceToolBridge, readOnlyTools: readonly string[]): Map<string, RegisteredTool> {
+function snapshotTools(bridge: InferenceToolBridge, readOnlyTools?: readonly string[]): Map<string, RegisteredTool> {
   let listed: InferenceToolSpec[];
   try {
     listed = bridge.list();
@@ -49,15 +49,16 @@ function snapshotTools(bridge: InferenceToolBridge, readOnlyTools: readonly stri
   }
 
   const tools = new Map<string, RegisteredTool>();
-  const allowedNames = new Set(readOnlyTools);
+  const names = new Set<string>();
+  const allowedNames = readOnlyTools === undefined ? undefined : new Set(readOnlyTools);
   for (const tool of listed) {
     if (!isRecord(tool) || typeof tool.name !== "string") {
       throw new DevinError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
     }
-    if (!allowedNames.has(tool.name)) continue;
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || tools.has(tool.name)) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || names.has(tool.name)) {
       throw new DevinError("invalid_request", "Windline tool names must be unique and use letters, digits, underscores, or hyphens.");
     }
+    names.add(tool.name);
     if (typeof tool.description !== "string" || !isRecord(tool.inputSchema)) {
       throw new DevinError("invalid_request", `Windline tool ${tool.name} must have a description and object JSON Schema.`);
     }
@@ -72,7 +73,9 @@ function snapshotTools(bridge: InferenceToolBridge, readOnlyTools: readonly stri
     } catch {
       throw new DevinError("invalid_request", `Windline tool ${tool.name} has a schema that cannot be copied.`);
     }
-    tools.set(spec.name, { spec, validate: compileValidator(spec.inputSchema) });
+    const validate = compileValidator(spec.inputSchema);
+    if (allowedNames !== undefined && !allowedNames.has(tool.name)) continue;
+    tools.set(spec.name, { spec, validate });
   }
   return tools;
 }
@@ -205,7 +208,7 @@ export async function openToolBridge(
   bridge: InferenceToolBridge,
   signal: AbortSignal,
   emit: RunEventCallback,
-  readOnlyTools: readonly string[] = [],
+  readOnlyTools?: readonly string[],
 ): Promise<OpenToolBridgeResult> {
   if (signal.aborted) throw new DevinError("cancelled", "Opening the Windline tool bridge was cancelled.");
 
@@ -229,7 +232,7 @@ export async function openToolBridge(
       name: spec.name,
       description: spec.description,
       inputSchema: spec.inputSchema,
-      annotations: { readOnlyHint: true },
+      ...(readOnlyTools === undefined ? {} : { annotations: { readOnlyHint: true } }),
     })),
   }));
   mcpServer.setRequestHandler(CallToolRequestSchema, (request, extra) => {
