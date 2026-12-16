@@ -17,6 +17,7 @@ const toolsRequested = process.env.WINDLINE_DEVIN_LIVE_TOOLS === "1";
 const credentialsSource = process.env.DEVIN_CREDENTIALS_FILE ?? "";
 const cliTimeoutMs = 120_000;
 const liveTimeoutMs = 480_000;
+const expectedCompactionWarning = 'plugin windline-agent: Inference provider "windline-devin" compacts without exposing boundaries; transcript continuity may be degraded.';
 
 type CliResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean };
 type LiveHome = { root: string; home: string; workspace: string; pluginDataDir: string; toolLog: string };
@@ -151,8 +152,12 @@ function runCoreCli(env: LiveHome, args: string[], input = "", timeoutMs = cliTi
 
 async function runCliOk(env: LiveHome, args: string[], input = ""): Promise<CliResult> {
   const result = await runCoreCli(env, args, input);
-  if (result.timedOut || result.code !== 0 || result.stderr.trim()) {
-    throw new Error("A Core CLI command failed or timed out. Captured CLI output was redacted.");
+  const stderr = result.stderr.trim();
+  const stderrCategory = stderr.length === 0 ? "empty"
+    : stderr === expectedCompactionWarning ? "expected-compaction-warning"
+      : "unexpected";
+  if (result.timedOut || result.code !== 0 || stderrCategory === "unexpected") {
+    throw new Error(`Core CLI failure: exitCode=${result.code ?? "unknown"}, timeout=${result.timedOut}, stderr=${stderrCategory}. Captured output was redacted.`);
   }
   return result;
 }
@@ -298,8 +303,11 @@ test.skipIf(!liveRequested)("runs two SWE 2.1 Low turns through Core Agent CLI w
     const stored = verifyStoredModelAndMode(env.pluginDataDir, firstNativeId);
     if (stored.nativeId !== firstNativeId) throw new Error("The cache id does not match the isolated Devin database.");
     console.log(`Devin live smoke passed: model=swe-2-1-low mode=ask turns=2 tools=0 replies=[${safeReply(first.text ?? "")}, ${safeReply(second.text ?? "")}].`);
-  } catch {
-    throw new Error(`Devin live smoke failed during ${phase}. Captured CLI output was redacted.`);
+  } catch (error) {
+    const safeDetail = error instanceof Error && error.message.startsWith("Core CLI failure:")
+      ? error.message
+      : "Captured CLI output was redacted.";
+    throw new Error(`Devin live smoke failed during ${phase}. ${safeDetail}`);
   } finally {
     if (env) await rm(env.root, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -349,8 +357,11 @@ test.skipIf(!liveRequested || !toolsRequested)("invokes the isolated Windline ge
       throw new Error("The tool-enabled Devin session did not use SWE 2.1 Low.");
     }
     console.log("Devin live MCP smoke passed: model=swe-2-1-low tool=get_weather calls=1.");
-  } catch {
-    throw new Error(`Devin live MCP smoke failed during ${phase}. Captured CLI output was redacted.`);
+  } catch (error) {
+    const safeDetail = error instanceof Error && error.message.startsWith("Core CLI failure:")
+      ? error.message
+      : "Captured CLI output was redacted.";
+    throw new Error(`Devin live MCP smoke failed during ${phase}. ${safeDetail}`);
   } finally {
     if (env) await rm(env.root, { recursive: true, force: true }).catch(() => undefined);
   }

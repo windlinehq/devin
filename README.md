@@ -124,11 +124,13 @@ bun ../core/bin/windline.ts plugin agent project create \
   --provider windline-devin --model swe-2-1-low --json
 bun ../core/bin/windline.ts plugin agent session create \
   --project PROJECT_ID --title "Devin conversation" --json
-bun ../core/bin/windline.ts plugin agent session send SESSION_ID "Summarize this workspace"
+bun ../core/bin/windline.ts plugin agent session send SESSION_ID "Reply with ACK"
 bun ../core/bin/windline.ts plugin agent session resume SESSION_ID
 ```
 
 `session resume` reads a follow-up message from standard input and exits at EOF. The provider uses ACP `session/load` for compatible turns and records the native session id in a private, rebuildable cache under the plugin data directory.
+
+Devin can compact its own conversation, but ACP does not expose a reliable compaction boundary. Windline cannot record that boundary, so Core Agent warns that transcript continuity may be degraded after Devin compacts a long session.
 
 ## Tests
 

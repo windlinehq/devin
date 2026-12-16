@@ -358,7 +358,9 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       !Object.hasOwn(record.message.result, "sessionId"))?.message.result as Record<string, any> | undefined;
     expect(loadResponse?.sessionId).toBeUndefined();
     expect(loadResponse?.configOptions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "model", currentValue: "swe-2-1-medium" }),
       expect.objectContaining({ id: "thought_level", currentValue: "low" }),
+      expect.objectContaining({ id: "speed", currentValue: "standard" }),
       expect.objectContaining({ id: "mode", currentValue: "ask" }),
     ]));
 
