@@ -84,36 +84,25 @@ The adapter gives Devin a temporary bearer token for the local MCP server and au
 
 ## Agent CLI example
 
-Core checks permissions when each operation runs. The Agent CLI uses Core's `root` user for project and session commands and the `plugin:windline-agent` principal for inference. Attach that principal to a service user, then grant both identities the Agent and Devin permissions below:
+The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
-```ts
-import { startCore } from "@windline/core";
+In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
 
-const home = process.env.WINDLINE_HOME;
-if (!home) throw new Error("Set WINDLINE_HOME to the intended Windline home.");
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  bun ../core/bin/windline.ts user create windline-agent-service &&
+  bun ../core/bin/windline.ts principal attach plugin:windline-agent windline-agent-service
+```
 
-const core = await startCore({ home });
-try {
-  const serviceId = "windline-agent-service";
-  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
-  core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-  const grants = [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.models.read",
-    "inference.run",
-    "inference.providers.windline-devin.run",
-    "inference.native_tools.use",
-  ];
-  for (const permission of grants) {
-    core.permissions.grantUserPermission(service.id, permission);
-    core.permissions.grantUserPermission("root", permission);
-  }
-} finally {
-  await core.stop();
-}
+Confirm the binding with `bun ../core/bin/windline.ts principal resolve plugin:windline-agent`. If it points to the intended service account, grant the permissions for this example.
+
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  service="$(bun ../core/bin/windline.ts principal resolve plugin:windline-agent)" &&
+  bun ../core/bin/windline.ts permission grant "$service" \
+    agent.projects.read agent.projects.write agent.sessions.create 'agent.sessions.*' \
+    inference.models.read inference.run inference.providers.windline-devin.run inference.native_tools.use &&
+  bun ../core/bin/windline.ts permission check "$service" inference.providers.windline-devin.run
 ```
 
 Enable both native-tool settings in `$WINDLINE_HOME/config.toml` when using Agent sessions:
