@@ -268,8 +268,11 @@ it("registers windline-devin, isolates Devin, and resumes an Agent CLI session t
       nativeToolsDisabled: false,
     });
     expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual(nativeNames);
-    expect(capabilities.unmediatedNativeTools.every((tool: { canDisable: boolean; enabledByDefault: boolean }) =>
-      tool.canDisable === true && tool.enabledByDefault === true)).toBe(true);
+    expect(capabilities.unmediatedNativeTools.every((tool: { enabledByDefault: boolean }) => tool.enabledByDefault)).toBe(true);
+    expect(capabilities.unmediatedNativeTools.filter((tool: { canDisable: boolean }) => !tool.canDisable)
+      .map((tool: { name: string }) => tool.name)).toEqual([
+        "mcp_call_tool", "mcp_list_servers", "mcp_list_tools", "mcp_read_resource", "read_page_content", "skill",
+      ]);
 
     const models = JSON.parse((await runCliOk(env, ["plugin", "devin", "models", "--json"])).stdout) as Array<Record<string, unknown>>;
     expect(models).toContainEqual(expect.objectContaining({

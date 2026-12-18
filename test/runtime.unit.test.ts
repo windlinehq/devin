@@ -562,8 +562,8 @@ describe("Devin ACP inference runtime", () => {
     expect(noGrant.options).toHaveLength(0);
   });
 
-  it("denies disabled native tools before asking the run approval callback", async () => {
-    const fixture = await makeFixture({ allowNativeTools: true, disabledTools: ["read"] }, {
+  it.each([{ disabledTools: ["read"] }, { minimizeNativeTools: true }])("denies excluded native tools before approval with %j", async config => {
+    const fixture = await makeFixture({ allowNativeTools: true, ...config }, {
       prompt: async (transport, sessionId) => {
         update(transport, sessionId, {
           sessionUpdate: "tool_call",
@@ -616,6 +616,21 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.bridgeAllowlists).toEqual([undefined]);
     expect(fixture.preparedToolNames).toEqual([["get_weather"]]);
     expect(fixture.transport.requests.find((item) => item.method === "session/new")?.params.mcpServers).toHaveLength(1);
+  });
+
+  it("keeps native safeguards and the Windline bridge in the minimal profile", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true, minimizeNativeTools: true });
+    const scope = fixture.runtime.scope();
+    const caller = { caller: "plugin:test" };
+    const capabilities = await scope.getCapabilities(caller);
+    expect(capabilities.canDisableNativeTools).toBe(false);
+    expect(capabilities.nativeToolsDisabled).toBe(false);
+    expect(capabilities.unmediatedNativeTools.filter(tool => tool.enabledByDefault).map(tool => tool.name)).toEqual([
+      "mcp_call_tool", "mcp_list_servers", "mcp_list_tools", "mcp_read_resource", "read_page_content", "skill",
+    ]);
+    expect((await scope.run(caller, userRequest({ allowNativeTools: false }))).error?.code).toBe("permission_denied");
+    expect((await scope.run(caller, userRequest(), { tools: weatherTools(), requestApproval: async () => false })).reason).toBe("stop");
+    expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
   });
 
   it("reports Devin native tools in the verified default order", async () => {

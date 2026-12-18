@@ -24,6 +24,7 @@ import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import { AcpTransport, type AcpRecord, type AcpRequestHandler, type AcpRequestOptions, type AcpTransportOptions } from "./acp.js";
 import { DevinError, isMissingSessionLoad, toInferenceError } from "./errors.js";
 import { fetchModels, resolveModel } from "./models.js";
+import { OBSERVED_NATIVE_TOOLS, retainedTools } from "./native.js";
 import { prepareTurn } from "./session.js";
 import { openToolBridge } from "./tools.js";
 import { isObject, readToolSpecs, validateRequest } from "./validation.js";
@@ -35,33 +36,6 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const PROMPT_TIMEOUT_MS = 10 * 60_000;
 const CANCEL_DRAIN_MS = 1_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
-const OBSERVED_NATIVE_TOOLS = [
-  "add_workspace_directory",
-  "edit",
-  "exec",
-  "find_file_by_name",
-  "get_output",
-  "grep",
-  "kill_shell",
-  "mcp_call_tool",
-  "mcp_list_servers",
-  "mcp_list_tools",
-  "mcp_read_resource",
-  "notebook_edit",
-  "notebook_read",
-  "read",
-  "read_page_content",
-  "read_subagent",
-  "request_scope",
-  "run_subagent",
-  "skill",
-  "todo_write",
-  "web_search",
-  "webfetch",
-  "write",
-  "write_to_process",
-] as const;
 
 type AcpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type AcpConfigOption = {
@@ -400,6 +374,9 @@ export class DevinRuntime {
   }
 
   private validateConfig(config: DevinConfig): void {
+    if (config.minimizeNativeTools !== undefined && typeof config.minimizeNativeTools !== "boolean") {
+      throw new DevinError("invalid_request", "minimizeNativeTools must be a boolean.");
+    }
     if (config.allowNativeTools !== undefined && typeof config.allowNativeTools !== "boolean") {
       throw new DevinError("invalid_request", "allowNativeTools must be a boolean.");
     }
@@ -452,8 +429,8 @@ export class DevinRuntime {
       nativeToolsDisabled: false,
       unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({
         name,
-        canDisable: true,
-        enabledByDefault: !disabledTools.has(name),
+        canDisable: !retainedTools.has(name),
+        enabledByDefault: retainedTools.has(name) || (!this.config.minimizeNativeTools && !disabledTools.has(name)),
       })),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
@@ -772,7 +749,7 @@ export class DevinRuntime {
       if (!callId?.trim() || !rule?.trim() || controller.signal.aborted || this.closed) return permissionResponse(params, false);
       if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
       const nativeCall = nativeCalls.get(callId);
-      if (!nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
+      if (this.config.minimizeNativeTools || !nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
         !isObject(nativeCall.input) || rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
         return permissionResponse(params, false);
       }
@@ -819,7 +796,7 @@ export class DevinRuntime {
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
         contextWindow: resolvedModel.contextWindow ?? model.contextWindow,
-        authKey: auth.fingerprint,
+        authKey: this.config.minimizeNativeTools ? auth.fingerprint + ":minimal" : auth.fingerprint,
         req: effectiveRequest,
         opts: { ...options, signal: controller.signal },
         config: {
@@ -837,7 +814,10 @@ export class DevinRuntime {
 
       transport = this.dependencies.transportFactory({
         executable: auth.executable,
-        args: ["--permission-mode", "normal", "acp", "--process-model", "in-process", "--model", resolvedModel.id],
+        args: [
+          ...(auth.agentConfigPath ? ["--config", auth.agentConfigPath] : []),
+          "--permission-mode", "normal", "acp", "--process-model", "in-process", "--model", resolvedModel.id,
+        ],
         cwd: auth.cwd,
         env: auth.environment,
         onNotification: handleNotification,

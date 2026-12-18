@@ -13,6 +13,7 @@
     "properties": {
       "devinPath": { "type": "string", "minLength": 1 },
       "allowNativeTools": { "type": "boolean" },
+      "minimizeNativeTools": { "type": "boolean", "description": "Disable known Devin built-ins and subagents. MCP and some other tools remain. Native permissions are still required." },
       "disabledTools": {
         "description": "Exact Devin built-in tool names to disable in the isolated Devin profile.",
         "type": "array",

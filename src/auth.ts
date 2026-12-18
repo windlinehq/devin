@@ -4,11 +4,13 @@ import { spawn } from "node:child_process";
 import { chmod, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { PluginContext } from "@windline/sdk";
+import { minimalExclusions } from "./native.js";
 import { DevinError } from "./errors.js";
 
 export type DevinConfig = {
   devinPath?: string;
   allowNativeTools?: boolean;
+  minimizeNativeTools?: boolean;
   disabledTools?: string[];
   readOnlyTools?: string[];
   handoffTokenCap?: number;
@@ -21,6 +23,7 @@ export type AuthResolution = {
   configured: boolean;
   cwd: string;
   executable: string;
+  agentConfigPath?: string;
 };
 
 export type AuthCommand = "login" | "logout";
@@ -138,7 +141,7 @@ async function prepareDirectories(context: PluginContext) {
   return { root, physicalRoot, appData, cwd, environment };
 }
 
-async function configureAgent(context: PluginContext, physicalRoot: string, disabledTools: readonly string[] = []): Promise<void> {
+async function configureAgent(context: PluginContext, physicalRoot: string, settings: DevinConfig): Promise<string | undefined> {
   const devinConfigDir = join(resolve(context.dataDir), "config", "devin");
   const configPath = join(devinConfigDir, "config.json");
   let temporaryPath: string | undefined;
@@ -162,7 +165,8 @@ async function configureAgent(context: PluginContext, physicalRoot: string, disa
     const oldAsk = Array.isArray(oldPermissions.ask) ? oldPermissions.ask.filter((rule): rule is string => typeof rule === "string") : [];
     const config = {
       ...existing,
-      disabled_tools: [...disabledTools],
+      ...(settings.minimizeNativeTools ? { subagents_enabled: false } : {}),
+      disabled_tools: [...new Set([...(settings.disabledTools ?? []), ...(settings.minimizeNativeTools ? minimalExclusions : [])])],
       // Devin's normal permission mode emits ACP permission requests for
       // operations that need approval. Ask explicitly for the documented
       // built-in tool classes that otherwise run without prompting.
@@ -174,8 +178,11 @@ async function configureAgent(context: PluginContext, physicalRoot: string, disa
     await fileHandle.sync();
     await fileHandle.close();
     fileHandle = undefined;
-    await rename(temporaryPath, configPath);
+    // Keep the operator's subagent preference intact when switching back.
+    const override = settings.minimizeNativeTools ? join(devinConfigDir, "windline-minimal.json") : undefined;
+    await rename(temporaryPath, override ?? configPath);
     temporaryPath = undefined;
+    return override;
   } catch {
     throw new DevinError("provider_unavailable", "Could not write Devin's isolated tool and permission configuration.", true);
   } finally {
@@ -208,7 +215,7 @@ async function configuredCredential(appData: string): Promise<{ configured: bool
 /** Build the only environment Devin subprocesses receive. Host auth, flags, config, and project state are omitted. */
 export async function resolveAuth(context: PluginContext, config: DevinConfig): Promise<AuthResolution> {
   const directories = await prepareDirectories(context);
-  await configureAgent(context, directories.physicalRoot, config.disabledTools);
+  const agentConfigPath = await configureAgent(context, directories.physicalRoot, config);
   const credential = await configuredCredential(directories.appData);
   const executable = config.devinPath ?? "devin";
   if (!executable.trim() || /[\u0000-\u001f\u007f]/.test(executable)) {
@@ -216,6 +223,7 @@ export async function resolveAuth(context: PluginContext, config: DevinConfig): 
   }
   return {
     environment: directories.environment,
+    ...(agentConfigPath ? { agentConfigPath } : {}),
     fingerprint: sha256(`devin-isolated-auth:${credential.digest}`),
     configured: credential.configured,
     cwd: directories.cwd,

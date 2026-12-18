@@ -84,6 +84,21 @@ describe("Devin isolated auth", () => {
     expect((await lstat(path)).mode & 0o777).toBe(0o600);
   });
 
+  it("isolates the minimal profile and preserves extra exclusions on reload", async () => {
+    const dataDir = await newRoot("windline-devin-minimal-");
+    await resolveAuth(context(dataDir), {});
+    const path = join(dataDir, "config", "devin", "config.json");
+    const original = await readFile(path, "utf8");
+    const auth = await resolveAuth(context(dataDir), { minimizeNativeTools: true, disabledTools: ["exec", "extra"] });
+    const saved = JSON.parse(await readFile(auth.agentConfigPath!, "utf8"));
+    expect(saved.subagents_enabled).toBe(false);
+    expect(saved.disabled_tools).toEqual(expect.arrayContaining(["read", "exec", "edit", "web_search", "extra"]));
+    expect(saved.disabled_tools.filter((name: string) => name === "exec")).toHaveLength(1);
+    expect(saved.disabled_tools).not.toContain("mcp_call_tool");
+    expect((await resolveAuth(context(dataDir), {})).agentConfigPath).toBeUndefined();
+    expect(await readFile(path, "utf8")).toBe(original);
+  });
+
   it("preserves unrelated Devin configuration while replacing managed policy atomically", async () => {
     const root = await newRoot("windline-devin-merge-config-");
     const dataDir = join(root, "plugin-data");
