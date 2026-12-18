@@ -43,6 +43,7 @@ export type PreparedTurn = {
 };
 
 export type PrepareTurnArgs = {
+  warn?: (message: string) => void;
   dataDir: string;
   cwd: string;
   contextWindow?: number;
@@ -78,7 +79,8 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
   const cache = new SessionCache(args.dataDir, args.config?.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS);
   const releaseSessionLock = await acquireSessionLock(`${cache.directory}\u0000${handoff.sessionId}`, opts.signal);
   try {
-    await cache.prune().catch(() => undefined);
+    const invalidate = () => cache.delete(handoff.sessionId).catch(() => args.warn?.("Session cache invalidation failed."));
+    await cache.prune().catch(() => args.warn?.("Session cache pruning failed."));
     const content = await turnContent(req, opts);
     const systemPromptHash = hash([
       WINDLINE_SYSTEM_INSTRUCTIONS,
@@ -98,7 +100,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
 
     const baseRecord = await cache.get(handoff.sessionId);
     const resumedRecord = baseRecord && canResume(baseRecord, handoff, compatibility) ? baseRecord : undefined;
-    if (baseRecord && !resumedRecord) await cache.delete(handoff.sessionId).catch(() => undefined);
+    if (baseRecord && !resumedRecord) await invalidate();
     const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
     const historyToSend = missedHistory(resumedRecord, handoff, compatibility);
     const historyOptions = {
@@ -130,7 +132,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       fallbackPromise = (async () => {
         // A failed load or prompt may have left the native transcript uncertain.
         // Forget its cache entry and reconstruct the next fresh prompt from Windline history.
-        await cache.delete(handoff.sessionId).catch(() => undefined);
+        await invalidate();
         activeRecord = undefined;
         activeResume = undefined;
         const freshHistory = selectHistory(handoff, entriesBeforeInput(handoff), {
@@ -149,7 +151,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       if (committed || closed) return;
       if (typeof nativeId !== "string" || nativeId.length === 0 || nativeId.length > 16_384 ||
           (activeResume !== undefined && nativeId !== activeResume)) {
-        await cache.delete(handoff.sessionId).catch(() => undefined);
+        await invalidate();
         committed = true;
         return;
       }
@@ -179,7 +181,8 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       try {
         await cache.set(handoff.sessionId, record);
       } catch {
-        await cache.delete(handoff.sessionId).catch(() => undefined);
+        args.warn?.("Session cache write failed. The next turn may need to rebuild history.");
+        await invalidate();
       }
       committed = true;
     };
@@ -190,7 +193,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
       try {
         // Failed/cancelled turns may have changed a native session partially.
         // ACP has no general delete method here, so invalidate only our cache.
-        if (!committed) await cache.delete(handoff.sessionId).catch(() => undefined);
+        if (!committed) await invalidate();
       } finally {
         releaseSessionLock();
       }

@@ -20,7 +20,7 @@ import type {
   ToolResult,
   ToolResultPart,
 } from "@windline/sdk";
-import { inferencePermissions } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import { AcpTransport, type AcpRecord, type AcpRequestHandler, type AcpRequestOptions, type AcpTransportOptions } from "./acp.js";
 import { DevinError, isMissingSessionLoad, toInferenceError } from "./errors.js";
 import { fetchModels, resolveModel } from "./models.js";
@@ -374,6 +374,10 @@ export class DevinRuntime {
     }
   }
 
+  private warn(message: string): void {
+    try { this.context?.log(message); } catch { /* Diagnostics must not interrupt a run. */ }
+  }
+
   scope(): InferenceScopeProvider {
     return {
       getCapabilities: (call) => this.getCapabilities(call),
@@ -489,10 +493,19 @@ export class DevinRuntime {
   }
 
   private async runRequest(call: CallInfo, original: InferenceRunRequest, options: InferenceRunOptions): Promise<InferenceRunResult> {
+    const started = performance.now();
     let finished = false;
     const finish = (result: InferenceRunResult): InferenceRunResult => {
       if (finished) return result;
       finished = true;
+      if (result.reason === "error") {
+        const code = result.error?.code;
+        const category = typeof code === "string" && Object.hasOwn(INFERENCE_ERROR_CODES, code) ? code : "unknown";
+        // Only correlate Windline-generated UUIDs. Callers can supply arbitrary strings.
+        const id = original?.runId;
+        const run = typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? ` run=${id}` : "";
+        this.warn(`Inference failed${run} code=${category} retryable=${result.error?.retryable === true} elapsedMs=${Math.round(performance.now() - started)}`);
+      }
       safeCallback(options.onEvent, { type: "finish", reason: result.reason,
         ...(result.effortUsed ? { effortUsed: result.effortUsed } : {}),
         ...(result.structuredOutput === undefined ? {} : { structuredOutput: result.structuredOutput }),
@@ -612,6 +625,9 @@ export class DevinRuntime {
     const compactionBoundary = inputIndex > 0 ? req.handoff!.entries[inputIndex - 1]!.id : undefined;
     const publish = (event: InferenceStreamEvent): void => {
       if (controller.signal.aborted || this.closed) return;
+      if (event.type === "tool_call_end" && event.mediation === "windline" && event.result.isError && !event.result.cancelled) {
+        this.warn("Windline tool call failed.");
+      }
       safeCallback(options.onEvent, event);
     };
 
@@ -740,7 +756,7 @@ export class DevinRuntime {
         if (typeof update.summary === "string") compactionSummaries.set(id, update.summary);
         const status = asString(update.status);
         if (status === "completed" || status === "complete" || status === "done") {
-          void emitCompaction(id, update).catch(() => undefined);
+          void emitCompaction(id, update).catch(() => this.warn("Compaction event delivery failed."));
         }
       }
     };
@@ -753,11 +769,11 @@ export class DevinRuntime {
       const callId = asString(toolCall.toolCallId);
       const meta = metadata(toolCall);
       const rule = asString(meta["cognition.ai/permissionRule"]);
-      if (!callId || !rule || controller.signal.aborted || this.closed) return permissionResponse(params, false);
+      if (!callId?.trim() || !rule?.trim() || controller.signal.aborted || this.closed) return permissionResponse(params, false);
       if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
       const nativeCall = nativeCalls.get(callId);
-      if (!nativeCall?.permissionRule || this.config.disabledTools?.includes(nativeCall.permissionRule) ||
-        rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
+      if (!nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
+        !isObject(nativeCall.input) || rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
         return permissionResponse(params, false);
       }
       // Reserve the call before awaiting user input so duplicate/concurrent ACP
@@ -768,7 +784,7 @@ export class DevinRuntime {
         approved = await options.requestApproval({
           prompt: `Devin requests permission to use ${nativeCall.name}. Input: ${JSON.stringify(nativeCall.input)}`,
           toolCallId: callId,
-          metadata: { provider: PROVIDER, toolName: nativeCall.name, permissionRule: rule },
+          metadata: { provider: PROVIDER, toolName: nativeCall.name, nativeTool: nativeCall.permissionRule, permissionRule: rule },
         }, controller.signal);
       } catch {
         approved = false;
@@ -799,6 +815,7 @@ export class DevinRuntime {
         toolBridge = await this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, this.config.readOnlyTools);
       }
       prepared = await this.dependencies.prepareTurn({
+        warn: (message: string) => this.warn(message),
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
         contextWindow: resolvedModel.contextWindow ?? model.contextWindow,
@@ -811,6 +828,12 @@ export class DevinRuntime {
         },
       });
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
+      // Devin does not expose a per-session native tool registry through ACP.
+      // Without the host callback, its own normal policy can still run tools
+      // that do not emit a permission request, so reject before starting ACP.
+      if (!options.requestApproval) {
+        throw new DevinError("permission_denied", "Devin native tools require a requestApproval callback.");
+      }
 
       transport = this.dependencies.transportFactory({
         executable: auth.executable,
@@ -851,6 +874,7 @@ export class DevinRuntime {
           session = this.sessionFromResponse(loaded, preparedResume);
         } catch (error) {
           if (!isMissingSessionLoad(error) || controller.signal.aborted) throw error;
+          this.warn("Native session missing. Starting a new session with handoff history.");
           const fallback = await prepared.fallback();
           content = safePromptContent(fallback.content);
           const created = rpcResponse(await transport.request("session/new", {
@@ -863,6 +887,7 @@ export class DevinRuntime {
         }
       } else {
         if (preparedResume) {
+          this.warn("ACP session loading unsupported. Starting a new session with handoff history.");
           const fallback = await prepared.fallback();
           content = safePromptContent(fallback.content);
         }
@@ -915,7 +940,7 @@ export class DevinRuntime {
         await prepared.commit(sessionId, usage?.contextTokens, resolvedModel.contextWindow ?? model.contextWindow);
         if (canCloseSession) {
           try { await transport.request("session/close", { sessionId }, { timeoutMs: CANCEL_DRAIN_MS }); }
-          catch { /* A completed session remains recoverable from the isolated native database. */ }
+          catch { this.warn("ACP session close failed."); }
         }
         return {
           reason: stopReason === "end_turn" ? "stop" : "length",
@@ -953,10 +978,10 @@ export class DevinRuntime {
       this.controllers.delete(controller);
       if (transport) {
         this.transports.delete(transport);
-        await transport.close().catch(() => undefined);
+        await transport.close().catch(() => this.warn("ACP transport cleanup failed."));
       }
-      if (toolBridge) await toolBridge.close().catch(() => undefined);
-      if (prepared) await prepared.close().catch(() => undefined);
+      if (toolBridge) await toolBridge.close().catch(() => this.warn("Tool bridge cleanup failed."));
+      if (prepared) await prepared.close().catch(() => this.warn("Session cleanup failed."));
     }
   }
 

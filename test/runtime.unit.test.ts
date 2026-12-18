@@ -131,6 +131,7 @@ class FakeAcp implements DevinSessionTransport {
 }
 
 type Fixture = {
+  logs: string[];
   runtime: DevinRuntime;
   transport: FakeAcp;
   options: AcpTransportOptions[];
@@ -229,7 +230,9 @@ async function makeFixture(
     },
   };
 
+  const logs: string[] = [];
   const context = {
+    log: (line: string) => logs.push(line),
     name: "windline-devin",
     dataDir: join(root, "provider-data"),
     config,
@@ -252,6 +255,7 @@ async function makeFixture(
   await runtime.open(context);
   return {
     runtime,
+    logs,
     get transport() { return transport!; },
     options,
     preparation,
@@ -300,6 +304,7 @@ describe("Devin ACP inference runtime", () => {
     const events: InferenceStreamEvent[] = [];
     const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
       onEvent: (event) => events.push(event),
+      requestApproval: async () => true,
     });
 
     expect(result).toMatchObject({ reason: "stop", text: "answer", effortUsed: "low" });
@@ -371,6 +376,25 @@ describe("Devin ACP inference runtime", () => {
           rawInput: { path: "sample.txt" },
           _meta: { "cognition.ai/inferenceToolName": "read" },
         });
+        const mismatchedRule = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "native-read#2", _meta: { "cognition.ai/permissionRule": "edit" } },
+          options: [{ optionId: "allow-mismatch", kind: "allow_once" }, { optionId: "reject-mismatch", kind: "reject_once" }],
+        }) as AcpRecord;
+        expect(mismatchedRule).toEqual({ outcome: { outcome: "selected", optionId: "reject-mismatch" } });
+        update(transport, sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "native-bad-input#3",
+          title: "Malformed read input",
+          rawInput: [],
+          _meta: { "cognition.ai/inferenceToolName": "read" },
+        });
+        const malformedInput = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "native-bad-input#3", _meta: { "cognition.ai/permissionRule": "read" } },
+          options: [{ optionId: "allow-malformed", kind: "allow_once" }, { optionId: "reject-malformed", kind: "reject_once" }],
+        }) as AcpRecord;
+        expect(malformedInput).toEqual({ outcome: { outcome: "selected", optionId: "reject-malformed" } });
         const nativeApproved = await (transport as unknown as { options: AcpTransportOptions }).options.onRequest!("session/request_permission", {
           sessionId,
           toolCall: { toolCallId: "native-read#2", _meta: { "cognition.ai/permissionRule": "read" } },
@@ -443,7 +467,7 @@ describe("Devin ACP inference runtime", () => {
     expect(approvals).toEqual([{
       prompt: 'Devin requests permission to use read. Input: {"path":"sample.txt"}',
       toolCallId: "native-read#2",
-      metadata: { provider: "windline-devin", toolName: "read", permissionRule: "read" },
+      metadata: { provider: "windline-devin", toolName: "read", nativeTool: "read", permissionRule: "read" },
     }]);
     expect(fixture.transport.configOptions.find((item) => item.id === "mode")?.currentValue).toBe("accept-edits");
     expect(fixture.transport.requests.filter((item) => item.method === "session/set_config_option").some((item) => item.params.configId === "mode")).toBe(false);
@@ -461,15 +485,27 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.preparedToolNames[0]).toEqual(["get_weather"]);
   });
 
+  it("rejects native-enabled runs before launch when the host approval callback is missing", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true });
+
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }));
+
+    expect(result.error?.code).toBe("permission_denied");
+    expect(result.error?.message).toContain("requestApproval callback");
+    expect(fixture.options).toHaveLength(0);
+  });
+
   it("rebuilds once only when session/load reports a missing session and suppresses its replay", async () => {
     const fixture = await makeFixture({ allowNativeTools: true }, { resume: "native-missing", missingLoad: true });
     const events: InferenceStreamEvent[] = [];
     const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
       onEvent: (event) => events.push(event),
+      requestApproval: async () => true,
     });
 
     expect(result).toMatchObject({ reason: "stop", text: "answer" });
     expect(fixture.fallbacks[0]).toBe(1);
+    expect(fixture.logs).toEqual(["Native session missing. Starting a new session with handoff history."]);
     expect(fixture.transport.requests.filter((item) => item.method === "session/prompt")).toHaveLength(1);
     expect(fixture.transport.requests.filter((item) => item.method === "session/new")).toHaveLength(1);
     expect(events.some((event) => event.type === "text_delta" && event.text === "replayed")).toBe(false);
@@ -478,7 +514,9 @@ describe("Devin ACP inference runtime", () => {
 
   it("does not prompt when Devin cannot retain the selected tier", async () => {
     const fixture = await makeFixture({ allowNativeTools: true }, { mismatchModelOption: true });
-    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }));
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
+      requestApproval: async () => true,
+    });
     expect(result.reason).toBe("error");
     expect(result.error?.code).toBe("model_not_found");
     expect(fixture.transport.requests.some((item) => item.method === "session/prompt")).toBe(false);
@@ -487,7 +525,9 @@ describe("Devin ACP inference runtime", () => {
 
   it("keeps an already selected same-tier model and tolerates an absent implicit standard speed option", async () => {
     const fixture = await makeFixture({ allowNativeTools: true }, { allowCurrentModelOption: true, noSpeedOption: true });
-    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }));
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
+      requestApproval: async () => true,
+    });
     expect(result.reason).toBe("stop");
     const setCalls = fixture.transport.requests.filter((item) => item.method === "session/set_config_option");
     expect(setCalls.some((item) => item.params.configId === "model")).toBe(false);
@@ -496,7 +536,9 @@ describe("Devin ACP inference runtime", () => {
 
   it("does not require or change an ACP mode option", async () => {
     const fixture = await makeFixture({ allowNativeTools: true }, { noModeOption: true });
-    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }));
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
+      requestApproval: async () => true,
+    });
 
     expect(result.reason).toBe("stop");
     expect(fixture.transport.configOptions.some((item) => item.id === "mode")).toBe(false);
@@ -552,6 +594,7 @@ describe("Devin ACP inference runtime", () => {
     const fixture = await makeFixture({ allowNativeTools: true, readOnlyTools: [] });
     const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
       tools: weatherTools(),
+      requestApproval: async () => true,
     });
     expect(result.reason).toBe("stop");
     expect(fixture.transport.requests.some((item) => item.method === "session/prompt")).toBe(true);
@@ -565,6 +608,7 @@ describe("Devin ACP inference runtime", () => {
     const fixture = await makeFixture({ allowNativeTools: true });
     const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
       tools: weatherTools(),
+      requestApproval: async () => true,
     });
 
     expect(result.reason).toBe("stop");
@@ -623,6 +667,7 @@ describe("Devin ACP inference runtime", () => {
     const workspaceFixture = await makeFixture();
     const workspaceResult = await workspaceFixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: join(workspaceFixture.root, "missing-workspace") }));
     expect(workspaceResult.error?.code).toBe("invalid_request");
+    expect(workspaceFixture.logs).toEqual([expect.stringMatching(/^Inference failed code=invalid_request retryable=false elapsedMs=\d+$/)]);
     expect(workspaceFixture.options).toHaveLength(0);
   });
 
@@ -631,6 +676,7 @@ describe("Devin ACP inference runtime", () => {
     const events: InferenceStreamEvent[] = [];
     const run = fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest({ workspaceDir: fixture.workspace }), {
       onEvent: (event) => events.push(event),
+      requestApproval: async () => true,
     });
     const transport = await fixture.transportReady;
     await transport.promptStartedPromise;
