@@ -117,6 +117,7 @@ function settingsItems(): SettingsItem[] {
   return [{ kind: "group", id: "runtime", label: "Runtime", items: [
     { kind: "input", id: "handoffTokenCap", label: "Handoff history token cap", description: "Maximum history tokens included in new runs. Clearing restores the startup config or the 16,000-token default.", type: "number", mode: "configured", min: 1_024, max: 64_000, step: 1, unit: "tokens", value: values.handoffTokenCap, default: values.handoffTokenCapDefault },
     { kind: "input", id: "enabled", label: "Accept new inference runs", description: "Disabling rejects new inference calls. Active runs and model discovery continue.", type: "boolean", mode: "live", value: values.enabled, default: true },
+    { kind: "input", id: "minimizeNativeTools", label: "Minimize Devin Tools", description: "Disable known built-ins and subagents for new requests. MCP, page reading and skills remain available. Native tool permissions are still required.", type: "boolean", mode: "live", value: values.minimizeNativeTools, default: values.minimizeNativeToolsDefault },
   ] }];
 }
 
@@ -125,9 +126,9 @@ function validateSettings(patch: SettingsPatch) {
   for (const [id, value] of Object.entries(patch)) {
     if (id === "handoffTokenCap" && value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1_024 || value > 64_000)) {
       issues.push({ inputId: id, message: "Use an integer from 1,024 to 64,000 tokens." });
-    } else if (id === "enabled" && value !== undefined && typeof value !== "boolean") {
+    } else if ((id === "enabled" || id === "minimizeNativeTools") && value !== undefined && typeof value !== "boolean") {
       issues.push({ inputId: id, message: "Choose true or false." });
-    } else if (id !== "handoffTokenCap" && id !== "enabled") {
+    } else if (id !== "handoffTokenCap" && id !== "enabled" && id !== "minimizeNativeTools") {
       issues.push({ inputId: id, message: "This setting is not supported." });
     }
   }

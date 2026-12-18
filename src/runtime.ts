@@ -279,6 +279,7 @@ export class DevinRuntime {
   private config: DevinConfig = {};
   private handoffTokenCapOverride?: number;
   private acceptingRuns = true;
+  private minimizeNativeToolsOverride?: boolean;
   private closed = false;
   private modelCache?: ModelCache;
   private readonly controllers = new Set<AbortController>();
@@ -304,16 +305,19 @@ export class DevinRuntime {
     this.validateConfig(this.config);
   }
 
-  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+  settingsValues() {
+    const minimizeNativeToolsDefault = this.config.minimizeNativeTools === true;
     return {
       handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
       enabled: this.acceptingRuns,
+      minimizeNativeTools: this.minimizeNativeToolsOverride ?? minimizeNativeToolsDefault,
+      minimizeNativeToolsDefault,
     };
   }
 
   applySettings(patch: SettingsPatch): void {
-    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "minimizeNativeTools")) {
       throw new TypeError("Unsupported runtime setting.");
     }
     if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
@@ -322,6 +326,11 @@ export class DevinRuntime {
     }
     if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
       throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "minimizeNativeTools")) {
+      const value = patch.minimizeNativeTools;
+      if (value !== undefined && typeof value !== "boolean") throw new TypeError("Invalid native tool setting.");
+      this.minimizeNativeToolsOverride = value;
     }
     if (Object.hasOwn(patch, "handoffTokenCap")) {
       this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
@@ -365,7 +374,7 @@ export class DevinRuntime {
     const controller = new AbortController();
     this.controllers.add(controller);
     try {
-      const auth = await this.dependencies.resolveAuth(this.context!, this.config);
+      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
       const models = await this.getModels(auth, controller.signal);
       return models.map((model) => structuredClone(model));
     } finally {
@@ -417,6 +426,7 @@ export class DevinRuntime {
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
+    const { minimizeNativeTools } = this.settingsValues();
     const disabledTools = new Set(this.config.disabledTools ?? []);
     return {
       provider: PROVIDER,
@@ -430,7 +440,7 @@ export class DevinRuntime {
       unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({
         name,
         canDisable: !retainedTools.has(name),
-        enabledByDefault: retainedTools.has(name) || (!this.config.minimizeNativeTools && !disabledTools.has(name)),
+        enabledByDefault: retainedTools.has(name) || (!minimizeNativeTools && !disabledTools.has(name)),
       })),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
@@ -443,7 +453,7 @@ export class DevinRuntime {
     const controller = new AbortController();
     this.controllers.add(controller);
     try {
-      const auth = await this.dependencies.resolveAuth(this.context!, this.config);
+      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
       if (controller.signal.aborted || this.closed) throw new DevinError("cancelled", "The model request was cancelled.");
       const models = await this.getModels(auth, controller.signal);
       return models.map((model) => structuredClone(model));
@@ -524,6 +534,7 @@ export class DevinRuntime {
 
       if (!this.acceptingRuns) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider settings.");
 
+      const { minimizeNativeTools } = this.settingsValues();
       const event = requestData(original, call.caller, exposedToolSpecs);
       let result: InferenceRunResult | undefined;
       const emitted = await this.context!.emit("inference@1", "RunStart", event, async (envelope) => {
@@ -536,7 +547,7 @@ export class DevinRuntime {
           validateRequest(effective, validatedOptions);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs);
+          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs, minimizeNativeTools);
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -573,6 +584,7 @@ export class DevinRuntime {
     req: InferenceRunRequest,
     options: InferenceRunOptions,
     toolSpecs: InferenceToolSpec[],
+    minimizeNativeTools: boolean,
   ): Promise<InferenceRunResult> {
     const controller = new AbortController();
     this.controllers.add(controller);
@@ -749,7 +761,7 @@ export class DevinRuntime {
       if (!callId?.trim() || !rule?.trim() || controller.signal.aborted || this.closed) return permissionResponse(params, false);
       if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
       const nativeCall = nativeCalls.get(callId);
-      if (this.config.minimizeNativeTools || !nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
+      if (minimizeNativeTools || !nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
         !isObject(nativeCall.input) || rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
         return permissionResponse(params, false);
       }
@@ -772,7 +784,7 @@ export class DevinRuntime {
 
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const auth = await this.dependencies.resolveAuth(this.context!, this.config);
+      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools });
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const originalWorkspace = await this.resolveWorkspace(req.workspaceDir, auth.cwd);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
@@ -796,7 +808,7 @@ export class DevinRuntime {
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
         contextWindow: resolvedModel.contextWindow ?? model.contextWindow,
-        authKey: this.config.minimizeNativeTools ? auth.fingerprint + ":minimal" : auth.fingerprint,
+        authKey: minimizeNativeTools ? auth.fingerprint + ":minimal" : auth.fingerprint,
         req: effectiveRequest,
         opts: { ...options, signal: controller.signal },
         config: {

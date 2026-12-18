@@ -190,7 +190,7 @@ async function makeFixture(
   let resolveTransport!: (value: FakeAcp) => void;
   const transportReady = new Promise<FakeAcp>((resolve) => { resolveTransport = resolve; });
   const dependencies: DevinRuntimeDependencies = {
-    resolveAuth: async () => auth,
+    resolveAuth: async (_context, config) => config.minimizeNativeTools ? { ...auth, agentConfigPath: "minimal.json" } : auth,
     fetchModels: async () => [model],
     resolveModel: () => ({
       id: "swe-2-1-low",
@@ -631,6 +631,17 @@ describe("Devin ACP inference runtime", () => {
     expect((await scope.run(caller, userRequest({ allowNativeTools: false }))).error?.code).toBe("permission_denied");
     expect((await scope.run(caller, userRequest(), { tools: weatherTools(), requestApproval: async () => false })).reason).toBe("stop");
     expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
+  });
+
+  it("applies live profile changes and restores the configured Devin default", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true, minimizeNativeTools: true });
+    const scope = fixture.runtime.scope();
+    for (const value of [false, true, false, undefined]) {
+      fixture.runtime.applySettings({ minimizeNativeTools: value });
+      const result = await scope.run({ caller: "plugin:test" }, userRequest(), { requestApproval: async () => false });
+      expect(result.reason).toBe("stop");
+      expect(fixture.options.at(-1)?.args.includes("minimal.json")).toBe(value ?? true);
+    }
   });
 
   it("reports Devin native tools in the verified default order", async () => {

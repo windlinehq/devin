@@ -50,10 +50,23 @@ it("persists configured settings on restart and gates only new inference runs", 
   expect(opened.ok).toBe(true);
   if (!opened.ok) return;
 
+  const inputId = "minimizeNativeTools";
+  expect(findInput(opened.snapshot.items, inputId)).toMatchObject({ mode: "live", type: "boolean", value: false });
+  const changed = await settings.change(call, {
+    sessionId: opened.snapshot.sessionId, delegation: "settings-proof", revision: opened.snapshot.revision,
+    inputId, mode: "live", op: "set", value: true,
+  });
+  expect(changed.ok).toBe(true);
+  if (!changed.ok) return;
+  expect(changed.snapshot.dirty).toEqual([]);
+  const capabilities = await inference.getCapabilities(call);
+  expect(capabilities.nativeToolsDisabled).toBe(false);
+  expect(capabilities.unmediatedNativeTools.filter(tool => tool.enabledByDefault)).toHaveLength(6);
+
   const staged = await settings.change(call, {
     sessionId: opened.snapshot.sessionId,
     delegation: "settings-proof",
-    revision: opened.snapshot.revision,
+    revision: changed.snapshot.revision,
     inputId: "handoffTokenCap",
     mode: "configured",
     op: "set",
@@ -91,6 +104,7 @@ it("persists configured settings on restart and gates only new inference runs", 
   const restored = await settings.open(call, { delegation: "settings-proof" });
   expect(restored.ok).toBe(true);
   if (!restored.ok) return;
+  expect(findInput(restored.snapshot.items, inputId)?.value).toBe(true);
   expect(findInput(restored.snapshot.items, "handoffTokenCap")?.value).toBe(12_288);
   expect(findInput(restored.snapshot.items, "enabled")?.value).toBe(false);
 
@@ -132,4 +146,14 @@ it("persists configured settings on restart and gates only new inference runs", 
   expect(enabledReset.ok).toBe(true);
   if (!enabledReset.ok) return;
   expect(findInput(enabledReset.snapshot.items, "enabled")?.value).toBe(true);
+  const restoredTools = await settings.change(call, {
+    sessionId: enabledReset.snapshot.sessionId, delegation: "settings-proof", revision: enabledReset.snapshot.revision,
+    inputId, mode: "live", op: "clear",
+  });
+  expect(restoredTools.ok).toBe(true);
+  if (!restoredTools.ok) return;
+  expect(findInput(restoredTools.snapshot.items, inputId)?.value).toBe(false);
+  const normal = await inference.getCapabilities(call);
+  expect(normal.nativeToolsDisabled).toBe(false);
+  expect(normal.unmediatedNativeTools.filter(tool => tool.enabledByDefault)).toHaveLength(24);
 });

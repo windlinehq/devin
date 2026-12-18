@@ -40,7 +40,13 @@ The provider gives Devin a private `HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, c
 
 ## Runtime settings
 
-The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-devin/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-devin.read` and `settings.providers.windline-devin.write`, delegated to this provider. Devin's built-in tool configuration remains controlled by plugin config, and does not bypass Windline's per-run `inference.native_tools.use` permission.
+The provider exposes three controls under **Runtime** in `settings@1`.
+
+- **Minimize Devin Tools** applies to new requests. Active requests keep their current tools.
+- **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.
+- **Handoff history token cap** applies after saving. Clearing restores the startup value or the 16,000-token default.
+
+Overrides persist across restarts in `data/windline-devin/settings.json` with file mode `0600` and directory mode `0700`. The provider leaves `config.toml` unchanged. Settings clients need delegated `settings.providers.windline-devin.read` and `settings.providers.windline-devin.write` permissions.
 
 Check plugin loading and the model catalog:
 
@@ -65,7 +71,7 @@ bun ../core/bin/windline.ts plugin devin models --json
 
 ## Native tool permissions
 
-Set `minimizeNativeTools = true` under `[windline-devin]` and reload the plugin to remove known built-ins and subagents. The adapter merges your extra `disabledTools` exclusions into a separate ACP profile and declines native approval requests. Registered Windline MCP calls still follow Agent's normal permission checks. Changing this setting starts a fresh Devin session with handoff history.
+Turn on **Minimize Devin Tools** to remove known built-ins and subagents. Clearing the switch restores `[windline-devin]`’s `minimizeNativeTools` value, which defaults to false. The adapter merges your extra `disabledTools` exclusions into a separate ACP profile and declines native approval requests. Registered Windline MCP calls still follow Agent's normal permission checks. Changing this setting starts a fresh Devin session with handoff history.
 
 **Native permissions are still required.** On Devin CLI 3000.17.20 with SWE-2.1 Medium the model still received `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `read_page_content`, and `skill`. Devin uses its MCP tools to reach Windline. Some operations can run without an ACP approval prompt, and the remaining tools may differ by CLI version or model.
 
