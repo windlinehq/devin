@@ -11,6 +11,7 @@ type CliCommand = "login" | "logout" | "status" | "models";
 
 const commands: readonly CliCommand[] = ["login", "logout", "status", "models"];
 const usage = `Usage
+  windline plugin devin migrate-secrets
   windline plugin devin login
   windline plugin devin logout [--json]
   windline plugin devin status [--json]

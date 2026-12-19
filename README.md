@@ -72,6 +72,21 @@ bun ../core/bin/windline.ts plugin devin models --json
 
 `login`, `logout`, and `status` run through the isolated Devin profile. `status --json` reports whether that profile is logged in. `models --json` uses the same private config and data directories as Agent runs.
 
+## Windline secret storage
+
+New file-based logins use Windline secrets when available. The native CLI still needs `data/devin/credentials.toml` under the plugin data directory during use. Windline restores it with mode 0600 for the operation, saves any refreshed credentials and removes the working copy after the last concurrent call. A crash or failed save can leave the private file behind. Check the file before retrying migration, which imports the local copy if it differs. Native OS keychain entries remain with the CLI.
+
+The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
+
+Grant the Core user attached to `plugin:windline-devin` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
+
+```sh
+windline permission grant "$user" secret.plugin.windline-devin.read secret.plugin.windline-devin.write secret.plugin.windline-devin.delete
+windline plugin devin migrate-secrets
+```
+
+Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
+
 ## Native tool permissions
 
 Turn on **Minimize Devin Tools** to remove known built-ins and subagents. Clearing the switch restores `[windline-devin]`’s `minimizeNativeTools` value, which defaults to false. The adapter merges your extra `disabledTools` exclusions into a separate ACP profile and declines native approval requests. Registered Windline MCP calls still follow Agent's normal permission checks. Changing this setting starts a fresh Devin session with handoff history.

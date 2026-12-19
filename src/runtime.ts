@@ -1,3 +1,4 @@
+import { NativeLogin } from "./native-login.js";
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type {
@@ -276,6 +277,7 @@ type RuntimeDependencies = {
 export type DevinRuntimeDependencies = Partial<RuntimeDependencies>;
 
 export class DevinRuntime {
+  login!: NativeLogin;
   private context?: PluginContext;
   private config: DevinConfig = {};
   private overrides: RuntimeSettings = {};
@@ -300,6 +302,7 @@ export class DevinRuntime {
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
+    this.login = new NativeLogin(context, ["data", "devin", "credentials.toml"], false);
     this.config = structuredClone(context.config as DevinConfig);
     this.validateConfig(this.config);
   }
@@ -441,16 +444,18 @@ export class DevinRuntime {
   private async listModels(call: CallInfo): Promise<ModelInfo[]> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const controller = new AbortController();
-    this.controllers.add(controller);
-    try {
-      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
-      if (controller.signal.aborted || this.closed) throw new DevinError("cancelled", "The model request was cancelled.");
-      const models = await this.getModels(auth, controller.signal);
-      return models.map((model) => structuredClone(model));
-    } finally {
-      this.controllers.delete(controller);
-    }
+    return this.login.use(async () => {
+      const controller = new AbortController();
+      this.controllers.add(controller);
+      try {
+        const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
+        if (controller.signal.aborted || this.closed) throw new DevinError("cancelled", "The model request was cancelled.");
+        const models = await this.getModels(auth, controller.signal);
+        return models.map((model) => structuredClone(model));
+      } finally {
+        this.controllers.delete(controller);
+      }
+    });
   }
 
   private async getModels(auth: Awaited<ReturnType<typeof resolveAuth>>, signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -538,7 +543,7 @@ export class DevinRuntime {
           validateRequest(effective, validatedOptions);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings);
+          result = await this.login.use(() => this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
