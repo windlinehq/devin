@@ -6,16 +6,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import type { PluginContext } from "@windline/sdk";
 import { minimalExclusions } from "./native.js";
 import { DevinError } from "./errors.js";
-
-export type DevinConfig = {
-  devinPath?: string;
-  allowNativeTools?: boolean;
-  minimizeNativeTools?: boolean;
-  disabledTools?: string[];
-  readOnlyTools?: string[];
-  handoffTokenCap?: number;
-  sessionCacheTtlDays?: number;
-};
+import type { DevinConfig } from "./config.js";
 
 export type AuthResolution = {
   environment: Record<string, string>;

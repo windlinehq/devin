@@ -4,36 +4,124 @@
   "displayName": "Devin",
   "icon": { "path": "src/icon.svg", "monochrome": true },
   "entry": "src/index.ts",
-  "provides": ["inference@1", "settings@1"],
+  "provides": ["inference@1"],
   "want": ["secret@1"],
   "permissions": [
     "secret.plugin.windline-devin.read",
     "secret.plugin.windline-devin.write",
     "secret.plugin.windline-devin.delete",
-    "settings.providers.windline-devin.read",
-    "settings.providers.windline-devin.write"
+    "config.plugins.windline-devin.read",
+    "config.plugins.windline-devin.write"
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
-      "devinPath": { "type": "string", "minLength": 1 },
-      "allowNativeTools": { "type": "boolean" },
-      "minimizeNativeTools": { "type": "boolean", "description": "Disable known Devin built-ins and subagents. MCP and some other tools remain. Native permissions are still required." },
+      "devinPath": {
+        "title": "Devin executable",
+        "description": "Executable path used for new Devin processes.",
+        "type": "string",
+        "minLength": 1,
+        "x-windline": { "live": true }
+      },
+      "allowNativeTools": {
+        "title": "Allow Devin built-ins",
+        "description": "Operator policy required before Devin's native tools can run. Inference still requires an approval callback and native-tool permission.",
+        "type": "boolean",
+        "x-windline": { "live": true }
+      },
+      "enabled": {
+        "title": "Accept new inference runs",
+        "description": "Disabling rejects new Devin inference runs. Active runs and model discovery continue.",
+        "type": "boolean",
+        "default": true,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime" }
+      },
+      "minimizeNativeTools": {
+        "title": "Operator minimum tool policy",
+        "description": "Operator policy that disables supported Devin built-ins and subagents. Client configuration cannot weaken it.",
+        "type": "boolean",
+        "x-windline": { "live": true }
+      },
+      "additionalMinimizeNativeTools": {
+        "title": "Minimize Devin tools",
+        "description": "Disable supported Devin built-ins and subagents in addition to the operator policy. This setting can only add restrictions.",
+        "type": "boolean",
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Devin built-ins" }
+      },
       "disabledTools": {
-        "description": "Exact Devin built-in tool names to disable in the isolated Devin profile.",
+        "title": "Operator-disabled Devin tools",
+        "description": "Exact Devin built-in names that the operator has disabled. Client configuration cannot remove these restrictions.",
         "type": "array",
         "uniqueItems": true,
-        "items": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+        "items": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "x-windline": { "live": true }
+      },
+      "additionalDisabledTools": {
+        "title": "Additional disabled Devin tools",
+        "description": "Add built-ins to the operator exclusions. This setting can only disable more tools.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "add_workspace_directory",
+            "edit",
+            "exec",
+            "find_file_by_name",
+            "get_output",
+            "grep",
+            "kill_shell",
+            "notebook_edit",
+            "notebook_read",
+            "read",
+            "read_subagent",
+            "request_scope",
+            "run_subagent",
+            "todo_write",
+            "web_search",
+            "webfetch",
+            "write",
+            "write_to_process"
+          ]
+        },
+        "default": [],
+        "x-windline": { "editable": true, "live": true, "control": "multiselect", "group": "Devin built-ins" }
       },
       "readOnlyTools": {
-        "description": "Optional exact-name allowlist. When omitted, all supplied Windline tools are exposed. When present, only listed tools are exposed and marked read-only.",
+        "title": "Operator Windline tool allowlist",
+        "description": "Operator-owned upper bound for Windline tools exposed to Devin. Client configuration can narrow this list only.",
         "type": "array",
         "uniqueItems": true,
-        "items": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+        "items": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "x-windline": { "live": true }
       },
-      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
-      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 }
+      "windlineToolAllowlist": {
+        "title": "Windline tool allowlist",
+        "description": "Optional exact tool names, one per line. Setting a list exposes only those tools with a read-only hint; an empty list hides all tools. Clear this field to restore the operator's policy. An operator allowlist remains the upper bound.",
+        "type": "string",
+        "maxLength": 16384,
+        "x-windline": { "editable": true, "live": true, "control": "multiline", "group": "Windline tools" }
+      },
+      "handoffTokenCap": {
+        "title": "Handoff history token cap",
+        "description": "Maximum history tokens included in new inference runs.",
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 64000,
+        "default": 16000,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "tokens" }
+      },
+      "sessionCacheTtlDays": {
+        "title": "Session cache lifetime",
+        "description": "Days to keep rebuildable native session references for future handoffs.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "default": 30,
+        "x-windline": { "editable": true, "live": true, "control": "duration", "group": "Runtime", "unit": "days" }
+      }
     },
     "additionalProperties": false
   }

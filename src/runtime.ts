@@ -3,6 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type {
   CallInfo,
+  ConfigRecord,
   InferenceError,
   InferenceRunEndSummary,
   InferenceRunOptions,
@@ -16,7 +17,6 @@ import type {
   PluginContext,
   ProviderCapabilities,
   ReasoningEffort,
-  SettingsPatch,
   TokenUsage,
   ToolResult,
   ToolResultPart,
@@ -26,11 +26,11 @@ import { AcpTransport, type AcpRecord, type AcpRequestHandler, type AcpRequestOp
 import { DevinError, isMissingSessionLoad, toInferenceError } from "./errors.js";
 import { fetchModels, resolveModel } from "./models.js";
 import { OBSERVED_NATIVE_TOOLS, retainedTools } from "./native.js";
-import { mergeSettings, toolNames, type RuntimeSettings } from "./settings-store.js";
-import { DEFAULT_SESSION_CACHE_TTL_DAYS, prepareTurn } from "./session.js";
+import { getDevinRuntimeOptions, validateDevinConfig, type DevinConfig } from "./config.js";
+import { prepareTurn } from "./session.js";
 import { openToolBridge } from "./tools.js";
 import { isObject, readToolSpecs, validateRequest } from "./validation.js";
-import { resolveAuth, type DevinConfig } from "./auth.js";
+import { resolveAuth } from "./auth.js";
 
 const PROVIDER = "windline-devin";
 const MODEL_CACHE_TTL_MS = 5 * 60_000;
@@ -280,7 +280,7 @@ export class DevinRuntime {
   login!: NativeLogin;
   private context?: PluginContext;
   private config: DevinConfig = {};
-  private overrides: RuntimeSettings = {};
+  private removeConfigListener?: () => void;
   private closed = false;
   private modelCache?: ModelCache;
   private readonly controllers = new Set<AbortController>();
@@ -303,41 +303,15 @@ export class DevinRuntime {
   async open(context: PluginContext): Promise<void> {
     this.context = context;
     this.login = new NativeLogin(context, ["data", "devin", "credentials.toml"], false);
-    this.config = structuredClone(context.config as DevinConfig);
-    this.validateConfig(this.config);
-  }
-
-  settingsValues() {
-    const minimizeNativeToolsDefault = this.config.minimizeNativeTools === true;
-    const availableTools = OBSERVED_NATIVE_TOOLS.filter(name => !retainedTools.has(name) && !this.config.disabledTools?.includes(name));
-    const excluded = availableTools.filter(name => this.overrides[`native.${name}`] === false);
-    const configured = this.config.readOnlyTools;
-    const restrictWindlineTools = configured !== undefined || this.overrides.restrictWindlineTools === true;
-    const selected = this.overrides.readOnlyTools === undefined ? configured ?? []
-      : toolNames(this.overrides.readOnlyTools).filter(name => !configured || configured.includes(name));
-    return {
-      handoffTokenCap: this.overrides.handoffTokenCap ?? this.config.handoffTokenCap ?? 16_000,
-      handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
-      sessionCacheTtlDays: this.overrides.sessionCacheTtlDays ?? this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
-      sessionCacheTtlDaysDefault: this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
-      enabled: this.overrides.enabled ?? true,
-      availableTools, excluded,
-      disabledTools: [...(this.config.disabledTools ?? []), ...excluded],
-      minimizeNativeTools: this.overrides.minimizeNativeTools ?? minimizeNativeToolsDefault,
-      minimizeNativeToolsDefault,
-      restrictWindlineTools,
-      configured, selected,
-      readOnlyTools: restrictWindlineTools ? selected : undefined,
-    };
-  }
-
-  applySettings(patch: SettingsPatch): void {
-    this.overrides = mergeSettings(this.overrides, patch);
+    this.replaceConfig(context.config.get());
+    this.removeConfigListener = context.config.onChange((next) => this.replaceConfig(next));
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.removeConfigListener?.();
+    this.removeConfigListener = undefined;
     this.modelCache = undefined;
     const activeRuns = [...this.activeRuns];
     for (const controller of this.controllers) controller.abort();
@@ -366,10 +340,12 @@ export class DevinRuntime {
 
   async cliModels(): Promise<ModelInfo[]> {
     this.requireReady();
+    const config = this.config;
+    const settings = getDevinRuntimeOptions(config);
     const controller = new AbortController();
     this.controllers.add(controller);
     try {
-      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
+      const auth = await this.dependencies.resolveAuth(this.context!, { ...config, minimizeNativeTools: settings.minimizeNativeTools, disabledTools: settings.disabledTools, readOnlyTools: settings.readOnlyTools });
       const models = await this.getModels(auth, controller.signal);
       return models.map((model) => structuredClone(model));
     } finally {
@@ -377,30 +353,9 @@ export class DevinRuntime {
     }
   }
 
-  private validateConfig(config: DevinConfig): void {
-    if (config.minimizeNativeTools !== undefined && typeof config.minimizeNativeTools !== "boolean") {
-      throw new DevinError("invalid_request", "minimizeNativeTools must be a boolean.");
-    }
-    if (config.allowNativeTools !== undefined && typeof config.allowNativeTools !== "boolean") {
-      throw new DevinError("invalid_request", "allowNativeTools must be a boolean.");
-    }
-    if (config.devinPath !== undefined && (typeof config.devinPath !== "string" || !config.devinPath.trim())) {
-      throw new DevinError("invalid_request", "devinPath must be a non-empty path.");
-    }
-    if (config.handoffTokenCap !== undefined && (!Number.isSafeInteger(config.handoffTokenCap) || config.handoffTokenCap < 1024 || config.handoffTokenCap > 64_000)) {
-      throw new DevinError("invalid_request", "handoffTokenCap must be between 1024 and 64000.");
-    }
-    if (config.sessionCacheTtlDays !== undefined && (!Number.isSafeInteger(config.sessionCacheTtlDays) || config.sessionCacheTtlDays < 1 || config.sessionCacheTtlDays > 365)) {
-      throw new DevinError("invalid_request", "sessionCacheTtlDays must be between 1 and 365.");
-    }
-    for (const key of ["readOnlyTools", "disabledTools"] as const) {
-      const names = config[key];
-      if (names !== undefined && (!Array.isArray(names) ||
-        names.some((name) => typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) ||
-        new Set(names).size !== names.length)) {
-        throw new DevinError("invalid_request", `${key} must contain unique exact tool names.`);
-      }
-    }
+  private replaceConfig(values: ConfigRecord): void {
+    validateDevinConfig(values);
+    this.config = structuredClone(values) as DevinConfig;
   }
 
   private requireReady(): void {
@@ -421,7 +376,8 @@ export class DevinRuntime {
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const { minimizeNativeTools, disabledTools } = this.settingsValues();
+    const settings = getDevinRuntimeOptions(this.config);
+    const { minimizeNativeTools, disabledTools } = settings;
     return {
       provider: PROVIDER,
       label: "Devin CLI (ACP)",
@@ -448,7 +404,9 @@ export class DevinRuntime {
       const controller = new AbortController();
       this.controllers.add(controller);
       try {
-        const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools: this.settingsValues().minimizeNativeTools });
+        const config = this.config;
+        const currentSettings = getDevinRuntimeOptions(config);
+        const auth = await this.dependencies.resolveAuth(this.context!, { ...config, minimizeNativeTools: currentSettings.minimizeNativeTools, disabledTools: currentSettings.disabledTools, readOnlyTools: currentSettings.readOnlyTools });
         if (controller.signal.aborted || this.closed) throw new DevinError("cancelled", "The model request was cancelled.");
         const models = await this.getModels(auth, controller.signal);
         return models.map((model) => structuredClone(model));
@@ -501,6 +459,7 @@ export class DevinRuntime {
 
     try {
       this.requireReady();
+      const config = this.config;
       const registeredToolSpecs = readToolSpecs(options.tools);
       const fullToolBridge: InferenceToolBridge | undefined = options.tools
         ? { list: () => registeredToolSpecs, call: options.tools.call.bind(options.tools) }
@@ -509,7 +468,7 @@ export class DevinRuntime {
         ? { ...options, tools: fullToolBridge }
         : options;
       validateRequest(original, validatedOptions);
-      const settings = this.settingsValues();
+      const settings = getDevinRuntimeOptions(config);
       const exposedToolSpecs = this.filterTools(registeredToolSpecs, settings.readOnlyTools);
       const exposedToolBridge: InferenceToolBridge | undefined = fullToolBridge
         ? { list: () => exposedToolSpecs, call: fullToolBridge.call }
@@ -518,7 +477,7 @@ export class DevinRuntime {
         ? { ...options, tools: exposedToolBridge }
         : options;
       if (original.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
-      if (this.config.allowNativeTools !== true || original.allowNativeTools !== true) {
+      if (config.allowNativeTools !== true || original.allowNativeTools !== true) {
         throw new DevinError("permission_denied", "Devin's native tools cannot be disabled; set allowNativeTools=true in provider configuration and on each run.");
       }
       this.requirePermission(call, inferencePermissions.run, original.delegation);
@@ -529,7 +488,7 @@ export class DevinRuntime {
       }
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
 
-      if (!settings.enabled) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider settings.");
+      if (!settings.enabled) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider configuration.");
 
       const event = requestData(original, call.caller, exposedToolSpecs);
       let result: InferenceRunResult | undefined;
@@ -543,7 +502,7 @@ export class DevinRuntime {
           validateRequest(effective, validatedOptions);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.login.use(() => this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings));
+          result = await this.login.use(() => this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings, config));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -580,7 +539,8 @@ export class DevinRuntime {
     req: InferenceRunRequest,
     options: InferenceRunOptions,
     toolSpecs: InferenceToolSpec[],
-    settings: ReturnType<DevinRuntime["settingsValues"]>,
+    settings: ReturnType<typeof getDevinRuntimeOptions>,
+    config: DevinConfig,
   ): Promise<InferenceRunResult> {
     const { minimizeNativeTools, disabledTools, readOnlyTools } = settings;
     let cleanupProfile: (() => Promise<void>) | undefined;
@@ -783,8 +743,8 @@ export class DevinRuntime {
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const auth = await this.dependencies.resolveAuth(this.context!, {
-        ...this.config, minimizeNativeTools, disabledTools, readOnlyTools,
-      }, settings.excluded.length > 0);
+        ...config, minimizeNativeTools, disabledTools, readOnlyTools,
+      }, settings.additionalDisabledTools.length > 0);
       cleanupProfile = auth.cleanupProfile;
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const originalWorkspace = await this.resolveWorkspace(req.workspaceDir, auth.cwd);

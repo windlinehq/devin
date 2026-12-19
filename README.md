@@ -34,22 +34,28 @@ allowNativeTools = false
 # disabledTools = ["webfetch", "web_search"]
 # handoffTokenCap = 16000
 # sessionCacheTtlDays = 30
+# minimizeNativeTools = true # operator policy
+# additionalMinimizeNativeTools = true
+# additionalDisabledTools = ["exec", "write"]
+# windlineToolAllowlist = "get_weather\nlist_files"
 ```
 
 The provider gives Devin a private `HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, cache, state, runtime, and temporary directory under `data/windline-devin`. In particular, `XDG_DATA_HOME` is `data/windline-devin/data`; Devin's credentials are kept at `data/windline-devin/data/devin/credentials.toml`. The provider does not inherit host Devin credentials, config, or XDG paths. `devin login` writes to this isolated profile. It does not use a host login as a fallback.
 
-## Runtime settings
+## Editable configuration
 
-Changes in `settings@1` apply to new runs. Save staged changes together or clear an override to restore its startup value.
+Core stores plugin configuration in `$WINDLINE_HOME/config.toml`. Clients with `config.plugins.windline-devin.read` and `config.plugins.windline-devin.write` can edit the fields marked editable in the plugin schema. Core commits edits to `config.toml`; the Devin plugin does not keep a separate settings file.
 
-- **Minimize Devin Tools** applies to new requests. Active requests keep their current tools.
-- **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.
-- **Handoff history token cap** applies after saving. Clearing restores the startup value or the 16,000-token default.
-- **Session cache lifetime** accepts 1 to 365 days and defaults to 30. Cache pruning runs during handoff preparation.
-- **Devin built-ins** lets you turn off individual supported tools. The provider always honors `disabledTools` in startup configuration. Minimizing native tools takes precedence and preserves individual choices. MCP, page reading and skills remain available.
-- Under **Windline tools**, enable **Restrict to read-only tools** and enter one exact tool name per line. An empty list hides every Windline tool when enabled. A configured `readOnlyTools` list locks this restriction on and limits the names you can select. The read-only hint describes a tool to Devin and cannot prevent writes.
+All editable fields below apply to new inference runs after a config commit. Active runs keep the values they started with. Defaults are display fallbacks and are not written into the config automatically.
 
-Overrides persist across restarts in `data/windline-devin/settings.json` with file mode `0600` and directory mode `0700`. The provider leaves `config.toml` unchanged. Settings clients need delegated `settings.providers.windline-devin.read` and `settings.providers.windline-devin.write` permissions.
+- `enabled` accepts or rejects new inference runs. Model discovery and active runs continue when it is false. Its default is `true`.
+- `handoffTokenCap` sets the maximum handoff history included in a new run. It accepts 1,024 to 64,000 tokens and defaults to 16,000.
+- `sessionCacheTtlDays` sets session cache lifetime from 1 to 365 days and defaults to 30. Cache pruning runs during handoff preparation.
+- `additionalMinimizeNativeTools` disables supported Devin built-ins and subagents for new runs. MCP, page reading and skills remain available. It can add to the operator's `minimizeNativeTools` policy but cannot turn that policy off. Its default is `false`.
+- `additionalDisabledTools` adds supported Devin built-ins to the operator's `disabledTools` exclusions. It can only disable more tools.
+- `windlineToolAllowlist` optionally narrows the Windline tools exposed to Devin. Enter one exact name per line. An empty string hides all Windline tools; clear the field to restore the operator policy. Operator `readOnlyTools` remains the upper bound. The read-only hint describes a tool to Devin and cannot prevent writes.
+
+`devinPath`, `allowNativeTools`, `minimizeNativeTools`, `disabledTools`, and `readOnlyTools` remain operator-owned config. Client edits cannot change those values.
 
 Check plugin loading and the model catalog:
 
@@ -89,7 +95,7 @@ Run the migration with the runtime stopped, then start it again. The command ver
 
 ## Native tool permissions
 
-Turn on **Minimize Devin Tools** to remove known built-ins and subagents. Clearing the switch restores `[windline-devin]`’s `minimizeNativeTools` value, which defaults to false. The adapter merges your extra `disabledTools` exclusions into a separate ACP profile and declines native approval requests. Registered Windline MCP calls still follow Agent's normal permission checks. Changing this setting starts a fresh Devin session with handoff history.
+Set `additionalMinimizeNativeTools = true` to remove known built-ins and subagents from new requests. Operators can enforce this with the non-editable `minimizeNativeTools` policy. The adapter merges `additionalDisabledTools` and operator `disabledTools` exclusions into a separate ACP profile and declines native approval requests. Registered Windline MCP calls still follow Agent's normal permission checks. Changing the native tool policy starts a fresh Devin session with handoff history.
 
 **Native permissions are still required.** On Devin CLI 3000.17.20 with SWE-2.1 Medium the model still received `mcp_call_tool`, `mcp_list_servers`, `mcp_list_tools`, `mcp_read_resource`, `read_page_content`, and `skill`. Devin uses its MCP tools to reach Windline. Some operations can run without an ACP approval prompt, and the remaining tools may differ by CLI version or model.
 
@@ -106,7 +112,7 @@ The active native tool names observed in a Devin Code session are `add_workspace
 
 Devin runs in a private scratch workspace under the plugin data directory. The adapter does not copy project files into that directory. Devin's permission mode does not provide filesystem or network isolation.
 
-Windline `tools@1` tools use a separate local HTTP MCP server. By default, Devin receives the tool set exposed to the inference run, with no `annotations.readOnlyHint` added. The optional `readOnlyTools` setting preserves the earlier restricted behavior: when present, only the exact listed names are exposed and marked with `readOnlyHint = true`; an empty list exposes no tools. Use it when an operator needs to narrow the tool set. It has no wildcard support. Validate config with `bun ../core/bin/windline.ts config validate` before starting an Agent session.
+Windline `tools@1` tools use a separate local HTTP MCP server. By default, Devin receives the tool set exposed to the inference run, with no `annotations.readOnlyHint` added. The editable `windlineToolAllowlist` narrows that set to exact listed names and marks them with `readOnlyHint = true`; an empty string exposes no tools. Operator `readOnlyTools` remains the upper bound. The hint does not enforce read-only access. Wildcards are unsupported. Validate config with `bun ../core/bin/windline.ts config validate` before starting an Agent session.
 
 The adapter gives Devin a temporary bearer token for the local MCP server and automatically handles ACP permission requests that match configured Windline tools. The actual `tools@1` dispatch then goes through Agent's approval interaction. Native Devin operations are routed to Agent approval from their ACP permission prompts. Each native tool call can receive one decision. Missing callbacks, disabled tool names, mismatched or malformed metadata, callback errors, stale requests, and cancellation deny the operation. The callback's `prompt` includes the native tool name and input. Devin's normal mode only guarantees an ACP prompt for the `read`, `edit`, `exec`, `grep`, and `glob` rules configured above; operation types that Devin does not surface as `session/request_permission` cannot participate in Agent's manual, auto, bypass, or restricted decisions and may remain available despite `disabledTools` exclusions.
 
@@ -181,7 +187,7 @@ DEVIN_CREDENTIALS_FILE=/path/to/devin/credentials.toml \
 bun test test/live.test.ts
 ```
 
-A second, separate live test invokes the ordinary unannotated fixture `get_weather` tool through the actual Windline MCP bridge, with no `readOnlyTools` config. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports exactly 18 C:
+A second, separate live test invokes the ordinary unannotated fixture `get_weather` tool through the actual Windline MCP bridge, with no operator `readOnlyTools` allowlist. It runs only when both live flags are set and checks that Devin calls `get_weather` exactly once with Paris and FR and reports exactly 18 C:
 
 ```sh
 WINDLINE_DEVIN_LIVE=1 \

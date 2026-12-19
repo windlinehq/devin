@@ -135,7 +135,7 @@ type Fixture = {
   runtime: DevinRuntime;
   transport: FakeAcp;
   options: AcpTransportOptions[];
-  preparation: Array<{ dataDir: string; cwd: string; req: InferenceRunRequest; signal?: AbortSignal }>;
+  preparation: Array<{ dataDir: string; cwd: string; req: InferenceRunRequest; signal?: AbortSignal; config?: { handoffTokenCap?: number; sessionCacheTtlDays?: number } }>;
   commits: Array<{ id: string; contextTokens?: number }>;
   fallbacks: number[];
   bridgeCloses: number[];
@@ -147,6 +147,7 @@ type Fixture = {
   workspace: string;
   isolatedCwd: string;
   transportReady: Promise<FakeAcp>;
+  updateConfig(config: Record<string, unknown>): void;
 };
 
 async function makeFixture(
@@ -179,7 +180,7 @@ async function makeFixture(
   };
   const options: AcpTransportOptions[] = [];
   const commits: Array<{ id: string; contextTokens?: number }> = [];
-  const preparation: Array<{ dataDir: string; cwd: string; req: InferenceRunRequest; signal?: AbortSignal }> = [];
+  const preparation: Array<{ dataDir: string; cwd: string; req: InferenceRunRequest; signal?: AbortSignal; config?: { handoffTokenCap?: number; sessionCacheTtlDays?: number } }> = [];
   const fallbacks = [0];
   const bridgeCloses = [0];
   const bridgeToolNames: string[][] = [];
@@ -201,7 +202,7 @@ async function makeFixture(
       modelOptions: scenario.allowCurrentModelOption ? ["swe-2-1-medium", "swe-2-1-priority"] : ["swe-2-1-medium"],
     }),
     prepareTurn: async (args) => {
-      preparation.push({ dataDir: args.dataDir, cwd: args.cwd, req: args.req, signal: args.opts.signal });
+      preparation.push({ dataDir: args.dataDir, cwd: args.cwd, req: args.req, signal: args.opts.signal, config: args.config });
       preparedToolNames.push(args.opts.tools?.list().map((tool) => tool.name) ?? []);
       return {
         content: [{ type: "text", text: "/context" }],
@@ -231,11 +232,19 @@ async function makeFixture(
   };
 
   const logs: string[] = [];
+  let currentConfig = structuredClone(config);
+  const configListeners = new Set<(next: Record<string, unknown>, previous: Record<string, unknown>) => void>();
   const context = {
     log: (line: string) => logs.push(line),
     name: "windline-devin",
     dataDir: join(root, "provider-data"),
-    config,
+    config: {
+      get: () => currentConfig,
+      onChange: (listener: (next: Record<string, unknown>, previous: Record<string, unknown>) => void) => {
+        configListeners.add(listener);
+        return () => configListeners.delete(listener);
+      },
+    },
     missingWantedScopes: [],
     scopes: { providers: () => [], call: async () => undefined, as: () => undefined },
     permissions: {
@@ -270,6 +279,11 @@ async function makeFixture(
     workspace,
     isolatedCwd,
     transportReady,
+    updateConfig(next) {
+      const previous = currentConfig;
+      currentConfig = structuredClone(next);
+      for (const listener of configListeners) listener(currentConfig, previous);
+    },
   };
 }
 
@@ -624,14 +638,14 @@ describe("Devin ACP inference runtime", () => {
     const run = () => scope.run({ caller: "plugin:test" }, userRequest(), {
       tools: weatherTools(), requestApproval: async () => true,
     });
-    fixture.runtime.applySettings({ restrictWindlineTools: false, readOnlyTools: "get_weather\nwrite" });
+    fixture.updateConfig({ allowNativeTools: true, readOnlyTools: ["get_weather", "read"], windlineToolAllowlist: "get_weather" });
     expect((await run()).reason).toBe("stop");
     expect(fixture.bridgeAllowlists).toEqual([["get_weather"]]);
-    fixture.runtime.applySettings({ readOnlyTools: "" });
+    fixture.updateConfig({ allowNativeTools: true, readOnlyTools: ["get_weather", "read"], windlineToolAllowlist: "" });
     expect((await run()).reason).toBe("stop");
     expect(fixture.preparedToolNames).toEqual([["get_weather"], []]);
     expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
-    expect(() => fixture.runtime.applySettings({ readOnlyTools: "get_weather\nget_weather" })).toThrow();
+    expect(() => fixture.updateConfig({ allowNativeTools: true, readOnlyTools: ["get_weather", "read"], windlineToolAllowlist: "get_weather\nget_weather" })).toThrow();
   });
 
   it("keeps native safeguards and the Windline bridge in the minimal profile", async () => {
@@ -649,15 +663,53 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
   });
 
-  it("applies live profile changes and restores the configured Devin default", async () => {
-    const fixture = await makeFixture({ allowNativeTools: true, minimizeNativeTools: true });
+  it("lets clients add minimization without removing the operator minimum", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true });
     const scope = fixture.runtime.scope();
     for (const value of [false, true, false, undefined]) {
-      fixture.runtime.applySettings({ minimizeNativeTools: value });
+      fixture.updateConfig({ allowNativeTools: true, ...(value === undefined ? {} : { additionalMinimizeNativeTools: value }) });
       const result = await scope.run({ caller: "plugin:test" }, userRequest(), { requestApproval: async () => false });
       expect(result.reason).toBe("stop");
-      expect(fixture.options.at(-1)?.args.includes("minimal.json")).toBe(value ?? true);
+      expect(fixture.options.at(-1)?.args.includes("minimal.json")).toBe(value ?? false);
     }
+
+    const operatorPolicy = await makeFixture({ allowNativeTools: true, minimizeNativeTools: true });
+    operatorPolicy.updateConfig({ allowNativeTools: true, minimizeNativeTools: true, additionalMinimizeNativeTools: false });
+    const result = await operatorPolicy.runtime.scope().run({ caller: "plugin:test" }, userRequest(), { requestApproval: async () => false });
+    expect(result.reason).toBe("stop");
+    expect(operatorPolicy.options.at(-1)?.args.includes("minimal.json")).toBe(true);
+  });
+
+  it("applies config commits to new runs and leaves an active run on its starting snapshot", async () => {
+    let announcePrompt!: () => void;
+    let finishPrompt!: () => void;
+    const promptStarted = new Promise<void>(resolve => { announcePrompt = resolve; });
+    const promptRelease = new Promise<void>(resolve => { finishPrompt = resolve; });
+    const fixture = await makeFixture({ allowNativeTools: true }, {
+      prompt: async () => {
+        announcePrompt();
+        await promptRelease;
+        return { stopReason: "end_turn" };
+      },
+    });
+    const run = () => fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest(), { requestApproval: async () => true });
+    const active = run();
+    await promptStarted;
+
+    fixture.updateConfig({ allowNativeTools: true, enabled: false });
+    finishPrompt();
+
+    expect((await active).reason).toBe("stop");
+    expect((await run()).error?.code).toBe("provider_unavailable");
+  });
+
+  it("uses committed handoff and session cache limits on new runs", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true });
+    fixture.updateConfig({ allowNativeTools: true, handoffTokenCap: 12_288, sessionCacheTtlDays: 7 });
+    const result = await fixture.runtime.scope().run({ caller: "plugin:test" }, userRequest(), { requestApproval: async () => true });
+
+    expect(result.reason).toBe("stop");
+    expect(fixture.preparation[0]?.config).toEqual({ handoffTokenCap: 12_288, sessionCacheTtlDays: 7 });
   });
 
   it("reports Devin native tools in the verified default order", async () => {
