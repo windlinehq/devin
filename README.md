@@ -40,11 +40,14 @@ The provider gives Devin a private `HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, c
 
 ## Runtime settings
 
-The provider exposes three controls under **Runtime** in `settings@1`.
+Changes in `settings@1` apply to new runs. Save staged changes together or clear an override to restore its startup value.
 
 - **Minimize Devin Tools** applies to new requests. Active requests keep their current tools.
 - **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.
 - **Handoff history token cap** applies after saving. Clearing restores the startup value or the 16,000-token default.
+- **Session cache lifetime** accepts 1 to 365 days and defaults to 30. Cache pruning runs during handoff preparation.
+- **Devin built-ins** lets you turn off individual supported tools. The provider always honors `disabledTools` in startup configuration. Minimizing native tools takes precedence and preserves individual choices. MCP, page reading and skills remain available.
+- Under **Windline tools**, enable **Restrict to read-only tools** and enter one exact tool name per line. An empty list hides every Windline tool when enabled. A configured `readOnlyTools` list locks this restriction on and limits the names you can select. The read-only hint describes a tool to Devin and cannot prevent writes.
 
 Overrides persist across restarts in `data/windline-devin/settings.json` with file mode `0600` and directory mode `0700`. The provider leaves `config.toml` unchanged. Settings clients need delegated `settings.providers.windline-devin.read` and `settings.providers.windline-devin.write` permissions.
 

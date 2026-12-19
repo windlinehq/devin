@@ -6,13 +6,12 @@ import {
   type PluginContext,
   type PluginRunInvocation,
   type SettingsItem,
-  type SettingsPatch,
   type SettingsScopeProvider,
 } from "@windline/sdk";
 import { authStatus, runAuthCommand } from "./auth.js";
 import { registerCli } from "./cli.js";
 import { DevinRuntime } from "./runtime.js";
-import { RuntimeSettingsStore } from "./settings-store.js";
+import { RuntimeSettingsStore, toolNames, validateSettings } from "./settings-store.js";
 
 const PROVIDER = "windline-devin";
 const inferenceEditableFields = {
@@ -118,21 +117,35 @@ function settingsItems(): SettingsItem[] {
     { kind: "input", id: "handoffTokenCap", label: "Handoff history token cap", description: "Maximum history tokens included in new runs. Clearing restores the startup config or the 16,000-token default.", type: "number", mode: "configured", min: 1_024, max: 64_000, step: 1, unit: "tokens", value: values.handoffTokenCap, default: values.handoffTokenCapDefault },
     { kind: "input", id: "enabled", label: "Accept new inference runs", description: "Disabling rejects new inference calls. Active runs and model discovery continue.", type: "boolean", mode: "live", value: values.enabled, default: true },
     { kind: "input", id: "minimizeNativeTools", label: "Minimize Devin Tools", description: "Disable known built-ins and subagents for new requests. MCP, page reading and skills remain available. Native tool permissions are still required.", type: "boolean", mode: "live", value: values.minimizeNativeTools, default: values.minimizeNativeToolsDefault },
-  ] }];
-}
-
-function validateSettings(patch: SettingsPatch) {
-  const issues = [];
-  for (const [id, value] of Object.entries(patch)) {
-    if (id === "handoffTokenCap" && value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1_024 || value > 64_000)) {
-      issues.push({ inputId: id, message: "Use an integer from 1,024 to 64,000 tokens." });
-    } else if ((id === "enabled" || id === "minimizeNativeTools") && value !== undefined && typeof value !== "boolean") {
-      issues.push({ inputId: id, message: "Choose true or false." });
-    } else if (id !== "handoffTokenCap" && id !== "enabled" && id !== "minimizeNativeTools") {
-      issues.push({ inputId: id, message: "This setting is not supported." });
-    }
-  }
-  return issues;
+    {
+      kind: "input", id: "sessionCacheTtlDays", label: "Session cache lifetime", type: "number",
+      mode: "configured", min: 1, max: 365, step: 1, unit: "days",
+      description: "Remove expired session cache entries on future handoffs.",
+      value: values.sessionCacheTtlDays, default: values.sessionCacheTtlDaysDefault,
+    },
+  ] }, {
+    kind: "group", id: "windline", label: "Windline tools",
+    items: [
+      {
+        kind: "input", id: "restrictWindlineTools", label: "Restrict to read-only tools", type: "boolean", mode: "configured",
+        description: "Expose only the listed tools and mark them read-only for Devin. An empty list hides all Windline tools.",
+        value: values.restrictWindlineTools, default: values.configured !== undefined,
+        ...(values.configured !== undefined ? { disabled: true, disabledReason: "The provider configuration requires an allowlist." } : {}),
+      },
+      {
+        kind: "input", id: "readOnlyTools", label: "Read-only tool names", type: "multiline", mode: "configured",
+        description: "Enter one exact Windline name per line. The read-only hint does not enforce read-only access.",
+        value: values.selected.join("\n"), default: values.configured?.join("\n") ?? "",
+      },
+    ],
+  }, {
+    kind: "group", id: "native", label: "Devin built-ins",
+    description: "Choose which built-ins Devin may use. Minimize Devin Tools takes precedence. MCP, page reading and skills remain available.",
+    items: values.availableTools.map(name => ({
+      kind: "input", type: "boolean", mode: "configured", id: `native.${name}`, label: name,
+      value: !values.excluded.includes(name), default: true,
+    })),
+  }];
 }
 
 export default {
@@ -149,7 +162,15 @@ export default {
     settings = createSettingsProvider(context, {
       title: "Devin",
       items: settingsItems,
-      validate: validateSettings,
+      validate: patch => {
+        const issues = validateSettings(patch);
+        const { configured } = opened.settingsValues();
+        if (configured && typeof patch.readOnlyTools === "string" &&
+            toolNames(patch.readOnlyTools).some(name => !configured.includes(name))) {
+          issues.push({ inputId: "readOnlyTools", message: "Only names allowed by the provider configuration can be selected." });
+        }
+        return issues;
+      },
       commit: async (patch) => {
         await settingsStore!.apply(patch);
         runtime!.applySettings(patch);

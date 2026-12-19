@@ -84,6 +84,19 @@ describe("Devin isolated auth", () => {
     expect((await lstat(path)).mode & 0o777).toBe(0o600);
   });
 
+  it("isolates concurrent custom tool selections from each other and the base profile", async () => {
+    const dataDir = await newRoot("windline-devin-custom-");
+    await resolveAuth(context(dataDir), {});
+    const first = await resolveAuth(context(dataDir), { disabledTools: ["exec"] }, true);
+    const second = await resolveAuth(context(dataDir), { disabledTools: ["edit"] }, true);
+    expect(JSON.parse(await readFile(first.agentConfigPath!, "utf8")).disabled_tools).toEqual(["exec"]);
+    expect(JSON.parse(await readFile(second.agentConfigPath!, "utf8")).disabled_tools).toEqual(["edit"]);
+    expect(JSON.parse(await readFile(join(dataDir, "config", "devin", "config.json"), "utf8")).disabled_tools).toEqual([]);
+    await first.cleanupProfile!();
+    await second.cleanupProfile!();
+    await expect(lstat(first.agentConfigPath!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("isolates the minimal profile and preserves extra exclusions on reload", async () => {
     const dataDir = await newRoot("windline-devin-minimal-");
     await resolveAuth(context(dataDir), {});

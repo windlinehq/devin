@@ -24,6 +24,7 @@ export type AuthResolution = {
   cwd: string;
   executable: string;
   agentConfigPath?: string;
+  cleanupProfile?: () => Promise<void>;
 };
 
 export type AuthCommand = "login" | "logout";
@@ -141,7 +142,7 @@ async function prepareDirectories(context: PluginContext) {
   return { root, physicalRoot, appData, cwd, environment };
 }
 
-async function configureAgent(context: PluginContext, physicalRoot: string, settings: DevinConfig): Promise<string | undefined> {
+async function configureAgent(context: PluginContext, physicalRoot: string, settings: DevinConfig, privateProfile: boolean): Promise<string | undefined> {
   const devinConfigDir = join(resolve(context.dataDir), "config", "devin");
   const configPath = join(devinConfigDir, "config.json");
   let temporaryPath: string | undefined;
@@ -178,6 +179,14 @@ async function configureAgent(context: PluginContext, physicalRoot: string, sett
     await fileHandle.sync();
     await fileHandle.close();
     fileHandle = undefined;
+    // Concurrent runs may have different tool selections. Give each custom
+    // selection its own file for the lifetime of the ACP process.
+    if (privateProfile) {
+      const profile = join(devinConfigDir, `windline-run-${randomBytes(12).toString("hex")}.json`);
+      await rename(temporaryPath, profile);
+      temporaryPath = undefined;
+      return profile;
+    }
     // Keep the operator's subagent preference intact when switching back.
     const override = settings.minimizeNativeTools ? join(devinConfigDir, "windline-minimal.json") : undefined;
     await rename(temporaryPath, override ?? configPath);
@@ -213,16 +222,17 @@ async function configuredCredential(appData: string): Promise<{ configured: bool
 }
 
 /** Build the only environment Devin subprocesses receive. Host auth, flags, config, and project state are omitted. */
-export async function resolveAuth(context: PluginContext, config: DevinConfig): Promise<AuthResolution> {
+export async function resolveAuth(context: PluginContext, config: DevinConfig, privateProfile = false): Promise<AuthResolution> {
   const directories = await prepareDirectories(context);
-  const agentConfigPath = await configureAgent(context, directories.physicalRoot, config);
   const credential = await configuredCredential(directories.appData);
   const executable = config.devinPath ?? "devin";
   if (!executable.trim() || /[\u0000-\u001f\u007f]/.test(executable)) {
     throw new DevinError("invalid_request", "devinPath must name a Devin executable.", false);
   }
+  const agentConfigPath = await configureAgent(context, directories.physicalRoot, config, privateProfile);
   return {
     environment: directories.environment,
+    ...(privateProfile && agentConfigPath ? { cleanupProfile: () => unlink(agentConfigPath) } : {}),
     ...(agentConfigPath ? { agentConfigPath } : {}),
     fingerprint: sha256(`devin-isolated-auth:${credential.digest}`),
     configured: credential.configured,

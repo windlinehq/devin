@@ -7,41 +7,74 @@ import type { SettingsPatch } from "@windline/sdk";
 export type RuntimeSettings = {
   handoffTokenCap?: number;
   enabled?: boolean;
+  sessionCacheTtlDays?: number;
+  [tool: `native.${string}`]: boolean | undefined;
+  restrictWindlineTools?: boolean;
+  readOnlyTools?: string;
   minimizeNativeTools?: boolean;
 };
 
 const SETTINGS_FILE = "settings.json";
-const MAX_SETTINGS_BYTES = 4_096;
+const MAX_SETTINGS_BYTES = 65_536;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function toolNames(text: string): string[] {
+  return text.split(/\r?\n/).map(name => name.trim()).filter(Boolean);
+}
+
+function settingIssue(id: string, value: unknown): string | undefined {
+  if (value === undefined) return;
+  switch (id) {
+    case "handoffTokenCap":
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 1_024 && value <= 64_000
+        ? undefined : "Use an integer from 1,024 to 64,000 tokens.";
+    case "sessionCacheTtlDays":
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 365
+        ? undefined : "Use an integer from 1 to 365 days.";
+    case "readOnlyTools": {
+      if (typeof value !== "string" || value.length > 16_384) return "Enter up to 16,384 characters.";
+      const names = toolNames(value);
+      if (names.some(name => !/^[A-Za-z0-9_-]{1,64}$/.test(name)) || new Set(names).size !== names.length) {
+        return "Enter one unique tool name per line using letters, digits, underscores or hyphens.";
+      }
+      return;
+    }
+    case "restrictWindlineTools":
+    case "minimizeNativeTools":
+    case "enabled":
+      return typeof value === "boolean" ? undefined : "Choose true or false.";
+    default:
+      if (/^native\.[A-Za-z0-9_-]{1,64}$/.test(id) && typeof value === "boolean") return;
+      return "Unsupported runtime setting.";
+  }
+}
+
+export function validateSettings(patch: SettingsPatch) {
+  return Object.entries(patch).flatMap(([inputId, value]) => {
+    const message = settingIssue(inputId, value);
+    return message ? [{ inputId, message }] : [];
+  });
+}
+
+export function mergeSettings(current: RuntimeSettings, patch: Record<string, unknown>): RuntimeSettings {
+  const next: Record<string, unknown> = { ...current };
+  for (const [id, value] of Object.entries(patch)) {
+    const issue = settingIssue(id, value);
+    if (issue) throw new TypeError(issue);
+    if (value === undefined) delete next[id];
+    else next[id] = value;
+  }
+  return next as RuntimeSettings;
 }
 
 function parseSettings(value: unknown): RuntimeSettings {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.values)) {
     throw new Error("Runtime settings file is invalid.");
   }
-  const stored = value.values;
-  if (Object.keys(stored).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "minimizeNativeTools")) {
-    throw new Error("Runtime settings file is invalid.");
-  }
-  const result: RuntimeSettings = {};
-  if (Object.hasOwn(stored, "handoffTokenCap")) {
-    const cap = stored.handoffTokenCap;
-    if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1_024 || cap > 64_000) {
-      throw new Error("Runtime settings file is invalid.");
-    }
-    result.handoffTokenCap = cap;
-  }
-  if (Object.hasOwn(stored, "minimizeNativeTools")) {
-    if (typeof stored.minimizeNativeTools !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.minimizeNativeTools = stored.minimizeNativeTools;
-  }
-  if (Object.hasOwn(stored, "enabled")) {
-    if (typeof stored.enabled !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.enabled = stored.enabled;
-  }
-  return result;
+  return mergeSettings({}, value.values);
 }
 
 export class RuntimeSettingsStore {
@@ -63,20 +96,7 @@ export class RuntimeSettingsStore {
   async apply(patch: SettingsPatch): Promise<void> {
     const update = this.pending.then(async () => {
       if (Object.keys(patch).length === 0) return;
-      const next = { ...this.values };
-      for (const [key, value] of Object.entries(patch)) {
-        if (key === "handoffTokenCap") {
-          if (value === undefined) delete next.handoffTokenCap;
-          else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1_024 && value <= 64_000) next.handoffTokenCap = value;
-          else throw new TypeError("Invalid handoff token cap.");
-        } else if (key === "enabled" || key === "minimizeNativeTools") {
-          if (value === undefined) delete next[key];
-          else if (typeof value === "boolean") next[key] = value;
-          else throw new TypeError("Invalid boolean setting.");
-        } else {
-          throw new TypeError(`Unsupported setting: ${key}.`);
-        }
-      }
+      const next = mergeSettings(this.values, patch);
       await writeSettings(join(this.dataDir, SETTINGS_FILE), next);
       this.values = next;
     });
@@ -104,6 +124,8 @@ async function readSettings(path: string): Promise<RuntimeSettings> {
 }
 
 async function writeSettings(path: string, values: RuntimeSettings): Promise<void> {
+  const serialized = JSON.stringify({ version: 1, values });
+  if (Buffer.byteLength(serialized) > MAX_SETTINGS_BYTES) throw new TypeError("Runtime settings exceed 64 KiB.");
   const directory = dirname(path);
   await ensurePrivateDirectory(directory);
 
@@ -113,7 +135,7 @@ async function writeSettings(path: string, values: RuntimeSettings): Promise<voi
     handle = await open(temporaryPath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
       0o600);
-    await handle.writeFile(JSON.stringify({ version: 1, values }), "utf8");
+    await handle.writeFile(serialized, "utf8");
     await handle.sync();
     await handle.close();
     handle = undefined;

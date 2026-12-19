@@ -157,3 +157,55 @@ it("persists configured settings on restart and gates only new inference runs", 
   expect(normal.nativeToolsDisabled).toBe(false);
   expect(normal.unmediatedNativeTools.filter(tool => tool.enabledByDefault)).toHaveLength(24);
 });
+
+it("commits tool and session settings together and honors configured exclusions after restart", async () => {
+  const root = await mkdtemp(join(tmpdir(), "windline-devin-settings-"));
+  roots.push(root);
+  const context = {
+    name: "windline-devin",
+    config: { handoffTokenCap: 24_000, allowNativeTools: true, disabledTools: ["write"] },
+    dataDir: join(root, "plugin-data"),
+    permissions: { check: () => ({ allowed: true }) },
+    tokens: { verifyDelegation: () => ({ userId: "settings-test-user", permissions: ["settings.providers.*"] }) },
+    scopes: { providers: () => [], call: async () => undefined, as: () => undefined },
+    emit: async () => ({ cancelled: false, cancels: [], errors: [] }),
+  } as unknown as PluginContext;
+  await plugin.init(context);
+
+  const call = { caller: "settings-test" };
+  const settings = provider<SettingsScopeProvider>(plugin.scopes["settings@1"]!);
+  const inference = provider<InferenceScopeProvider>(plugin.scopes["inference@1"]!);
+  const delegation = "settings-proof";
+  const opened = await settings.open(call, { delegation });
+  if (!opened.ok) throw new Error("Failed to open settings.");
+  let { snapshot } = opened;
+  const { sessionId } = snapshot;
+  expect(findInput(snapshot.items, "native.write")).toBeUndefined();
+  const invalid = await settings.change(call, {
+    sessionId, delegation, revision: snapshot.revision, inputId: "sessionCacheTtlDays", mode: "configured", op: "set", value: 0,
+  });
+  expect(invalid.ok).toBe(false);
+  const changes = [
+    ["sessionCacheTtlDays", 7],
+    ["native.exec", false], ["restrictWindlineTools", true], ["readOnlyTools", "read\nlist"],
+  ] as const;
+  const initial = await inference.getCapabilities(call);
+  for (const [inputId, value] of changes) {
+    const changed = await settings.change(call, {
+      sessionId, delegation, revision: snapshot.revision, inputId, mode: "configured", op: "set", value,
+    });
+    if (!changed.ok) throw new Error(`Failed to stage ${inputId}.`);
+    snapshot = changed.snapshot;
+  }
+  expect(await inference.getCapabilities(call)).toEqual(initial);
+  const saved = await settings.save(call, { sessionId, delegation, revision: snapshot.revision });
+  expect(saved.ok).toBe(true);
+  await plugin.unload();
+  await plugin.init(context);
+  const restored = await settings.open(call, { delegation });
+  if (!restored.ok) throw new Error("Failed to reopen settings.");
+  for (const [inputId, value] of changes) expect(findInput(restored.snapshot.items, inputId)?.value).toBe(value);
+  const capabilities = await inference.getCapabilities(call);
+  expect(capabilities.unmediatedNativeTools.find(tool => tool.name === "exec")?.enabledByDefault).toBe(false);
+  expect(capabilities.unmediatedNativeTools.find(tool => tool.name === "write")?.enabledByDefault).toBe(false);
+});

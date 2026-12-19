@@ -20,7 +20,7 @@ import {
   type SessionRecord,
 } from "./session-cache.js";
 
-const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
+export const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
 const sessionLockTails = new Map<string, Promise<void>>();
 
 export { DEVIN_PROVIDER, SessionCache, canResume, compatibilityKey, missedHistory };

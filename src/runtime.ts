@@ -25,7 +25,8 @@ import { AcpTransport, type AcpRecord, type AcpRequestHandler, type AcpRequestOp
 import { DevinError, isMissingSessionLoad, toInferenceError } from "./errors.js";
 import { fetchModels, resolveModel } from "./models.js";
 import { OBSERVED_NATIVE_TOOLS, retainedTools } from "./native.js";
-import { prepareTurn } from "./session.js";
+import { mergeSettings, toolNames, type RuntimeSettings } from "./settings-store.js";
+import { DEFAULT_SESSION_CACHE_TTL_DAYS, prepareTurn } from "./session.js";
 import { openToolBridge } from "./tools.js";
 import { isObject, readToolSpecs, validateRequest } from "./validation.js";
 import { resolveAuth, type DevinConfig } from "./auth.js";
@@ -277,9 +278,7 @@ export type DevinRuntimeDependencies = Partial<RuntimeDependencies>;
 export class DevinRuntime {
   private context?: PluginContext;
   private config: DevinConfig = {};
-  private handoffTokenCapOverride?: number;
-  private acceptingRuns = true;
-  private minimizeNativeToolsOverride?: boolean;
+  private overrides: RuntimeSettings = {};
   private closed = false;
   private modelCache?: ModelCache;
   private readonly controllers = new Set<AbortController>();
@@ -307,37 +306,30 @@ export class DevinRuntime {
 
   settingsValues() {
     const minimizeNativeToolsDefault = this.config.minimizeNativeTools === true;
+    const availableTools = OBSERVED_NATIVE_TOOLS.filter(name => !retainedTools.has(name) && !this.config.disabledTools?.includes(name));
+    const excluded = availableTools.filter(name => this.overrides[`native.${name}`] === false);
+    const configured = this.config.readOnlyTools;
+    const restrictWindlineTools = configured !== undefined || this.overrides.restrictWindlineTools === true;
+    const selected = this.overrides.readOnlyTools === undefined ? configured ?? []
+      : toolNames(this.overrides.readOnlyTools).filter(name => !configured || configured.includes(name));
     return {
-      handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
+      handoffTokenCap: this.overrides.handoffTokenCap ?? this.config.handoffTokenCap ?? 16_000,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
-      enabled: this.acceptingRuns,
-      minimizeNativeTools: this.minimizeNativeToolsOverride ?? minimizeNativeToolsDefault,
+      sessionCacheTtlDays: this.overrides.sessionCacheTtlDays ?? this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
+      sessionCacheTtlDaysDefault: this.config.sessionCacheTtlDays ?? DEFAULT_SESSION_CACHE_TTL_DAYS,
+      enabled: this.overrides.enabled ?? true,
+      availableTools, excluded,
+      disabledTools: [...(this.config.disabledTools ?? []), ...excluded],
+      minimizeNativeTools: this.overrides.minimizeNativeTools ?? minimizeNativeToolsDefault,
       minimizeNativeToolsDefault,
+      restrictWindlineTools,
+      configured, selected,
+      readOnlyTools: restrictWindlineTools ? selected : undefined,
     };
   }
 
   applySettings(patch: SettingsPatch): void {
-    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "minimizeNativeTools")) {
-      throw new TypeError("Unsupported runtime setting.");
-    }
-    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
-      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
-      throw new TypeError("Invalid handoff token cap.");
-    }
-    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
-      throw new TypeError("Invalid enabled setting.");
-    }
-    if (Object.hasOwn(patch, "minimizeNativeTools")) {
-      const value = patch.minimizeNativeTools;
-      if (value !== undefined && typeof value !== "boolean") throw new TypeError("Invalid native tool setting.");
-      this.minimizeNativeToolsOverride = value;
-    }
-    if (Object.hasOwn(patch, "handoffTokenCap")) {
-      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
-    }
-    if (Object.hasOwn(patch, "enabled")) {
-      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
-    }
+    this.overrides = mergeSettings(this.overrides, patch);
   }
 
   async close(): Promise<void> {
@@ -426,8 +418,7 @@ export class DevinRuntime {
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requireReady();
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const { minimizeNativeTools } = this.settingsValues();
-    const disabledTools = new Set(this.config.disabledTools ?? []);
+    const { minimizeNativeTools, disabledTools } = this.settingsValues();
     return {
       provider: PROVIDER,
       label: "Devin CLI (ACP)",
@@ -440,7 +431,7 @@ export class DevinRuntime {
       unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({
         name,
         canDisable: !retainedTools.has(name),
-        enabledByDefault: retainedTools.has(name) || (!minimizeNativeTools && !disabledTools.has(name)),
+        enabledByDefault: retainedTools.has(name) || (!minimizeNativeTools && !disabledTools.includes(name)),
       })),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
@@ -513,7 +504,8 @@ export class DevinRuntime {
         ? { ...options, tools: fullToolBridge }
         : options;
       validateRequest(original, validatedOptions);
-      const exposedToolSpecs = this.filterTools(registeredToolSpecs);
+      const settings = this.settingsValues();
+      const exposedToolSpecs = this.filterTools(registeredToolSpecs, settings.readOnlyTools);
       const exposedToolBridge: InferenceToolBridge | undefined = fullToolBridge
         ? { list: () => exposedToolSpecs, call: fullToolBridge.call }
         : undefined;
@@ -532,9 +524,8 @@ export class DevinRuntime {
       }
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
 
-      if (!this.acceptingRuns) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider settings.");
+      if (!settings.enabled) throw new DevinError("provider_unavailable", "New Devin inference runs are disabled in provider settings.");
 
-      const { minimizeNativeTools } = this.settingsValues();
       const event = requestData(original, call.caller, exposedToolSpecs);
       let result: InferenceRunResult | undefined;
       const emitted = await this.context!.emit("inference@1", "RunStart", event, async (envelope) => {
@@ -547,7 +538,7 @@ export class DevinRuntime {
           validateRequest(effective, validatedOptions);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs, minimizeNativeTools);
+          result = await this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings);
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -584,8 +575,10 @@ export class DevinRuntime {
     req: InferenceRunRequest,
     options: InferenceRunOptions,
     toolSpecs: InferenceToolSpec[],
-    minimizeNativeTools: boolean,
+    settings: ReturnType<DevinRuntime["settingsValues"]>,
   ): Promise<InferenceRunResult> {
+    const { minimizeNativeTools, disabledTools, readOnlyTools } = settings;
+    let cleanupProfile: (() => Promise<void>) | undefined;
     const controller = new AbortController();
     this.controllers.add(controller);
     const externalAbort = () => controller.abort();
@@ -761,7 +754,7 @@ export class DevinRuntime {
       if (!callId?.trim() || !rule?.trim() || controller.signal.aborted || this.closed) return permissionResponse(params, false);
       if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
       const nativeCall = nativeCalls.get(callId);
-      if (minimizeNativeTools || !nativeCall?.permissionRule || this.config.disabledTools?.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
+      if (minimizeNativeTools || !nativeCall?.permissionRule || disabledTools.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
         !isObject(nativeCall.input) || rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
         return permissionResponse(params, false);
       }
@@ -784,7 +777,10 @@ export class DevinRuntime {
 
     try {
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const auth = await this.dependencies.resolveAuth(this.context!, { ...this.config, minimizeNativeTools });
+      const auth = await this.dependencies.resolveAuth(this.context!, {
+        ...this.config, minimizeNativeTools, disabledTools, readOnlyTools,
+      }, settings.excluded.length > 0);
+      cleanupProfile = auth.cleanupProfile;
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const originalWorkspace = await this.resolveWorkspace(req.workspaceDir, auth.cwd);
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
@@ -801,19 +797,23 @@ export class DevinRuntime {
 
       const toolBridgeInput = options.tools && toolSpecs.length > 0 ? options.tools : undefined;
       if (toolBridgeInput) {
-        toolBridge = await this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, this.config.readOnlyTools);
+        toolBridge = await this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, readOnlyTools);
       }
       prepared = await this.dependencies.prepareTurn({
         warn: (message: string) => this.warn(message),
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
         contextWindow: resolvedModel.contextWindow ?? model.contextWindow,
-        authKey: minimizeNativeTools ? auth.fingerprint + ":minimal" : auth.fingerprint,
+        // A resumed ACP session must have the same tool policy. Keep the
+        // original cache identity for runs without exclusions or annotations.
+        authKey: disabledTools.length || readOnlyTools
+          ? JSON.stringify([auth.fingerprint, minimizeNativeTools, disabledTools, readOnlyTools])
+          : minimizeNativeTools ? auth.fingerprint + ":minimal" : auth.fingerprint,
         req: effectiveRequest,
         opts: { ...options, signal: controller.signal },
         config: {
-          handoffTokenCap: this.settingsValues().handoffTokenCap,
-          ...(this.config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: this.config.sessionCacheTtlDays }),
+          handoffTokenCap: settings.handoffTokenCap,
+          sessionCacheTtlDays: settings.sessionCacheTtlDays,
         },
       });
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
@@ -972,6 +972,7 @@ export class DevinRuntime {
         this.transports.delete(transport);
         await transport.close().catch(() => this.warn("ACP transport cleanup failed."));
       }
+      await cleanupProfile?.().catch(() => this.warn("Tool profile cleanup failed."));
       if (toolBridge) await toolBridge.close().catch(() => this.warn("Tool bridge cleanup failed."));
       if (prepared) await prepared.close().catch(() => this.warn("Session cleanup failed."));
     }
@@ -1055,9 +1056,9 @@ export class DevinRuntime {
     return original;
   }
 
-  private filterTools(specs: InferenceToolSpec[]): InferenceToolSpec[] {
-    if (this.config.readOnlyTools === undefined) return specs;
-    const allowlist = new Set(this.config.readOnlyTools);
+  private filterTools(specs: InferenceToolSpec[], readOnlyTools?: string[]): InferenceToolSpec[] {
+    if (readOnlyTools === undefined) return specs;
+    const allowlist = new Set(readOnlyTools);
     return specs.filter((spec) => allowlist.has(spec.name));
   }
 }

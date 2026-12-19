@@ -618,6 +618,22 @@ describe("Devin ACP inference runtime", () => {
     expect(fixture.transport.requests.find((item) => item.method === "session/new")?.params.mcpServers).toHaveLength(1);
   });
 
+  it("narrows the configured tool list for the bridge and handoff without broadening startup permissions", async () => {
+    const fixture = await makeFixture({ allowNativeTools: true, readOnlyTools: ["get_weather", "read"] });
+    const scope = fixture.runtime.scope();
+    const run = () => scope.run({ caller: "plugin:test" }, userRequest(), {
+      tools: weatherTools(), requestApproval: async () => true,
+    });
+    fixture.runtime.applySettings({ restrictWindlineTools: false, readOnlyTools: "get_weather\nwrite" });
+    expect((await run()).reason).toBe("stop");
+    expect(fixture.bridgeAllowlists).toEqual([["get_weather"]]);
+    fixture.runtime.applySettings({ readOnlyTools: "" });
+    expect((await run()).reason).toBe("stop");
+    expect(fixture.preparedToolNames).toEqual([["get_weather"], []]);
+    expect(fixture.bridgeToolNames).toEqual([["get_weather"]]);
+    expect(() => fixture.runtime.applySettings({ readOnlyTools: "get_weather\nget_weather" })).toThrow();
+  });
+
   it("keeps native safeguards and the Windline bridge in the minimal profile", async () => {
     const fixture = await makeFixture({ allowNativeTools: true, minimizeNativeTools: true });
     const scope = fixture.runtime.scope();
