@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ModelInfo, PluginContext } from "@windline/sdk";
+import type { CliPrompts, ModelInfo, PluginContext, PluginCliHost } from "@windline/sdk";
+import { createPluginCliHost } from "@windline/core";
 import { runAuthCommand } from "../src/auth.js";
-import { registerCli } from "../src/cli.js";
+import { registerCli, resolveDevinCliArgs } from "../src/cli.js";
 
 const context = { name: "windline-devin" } as PluginContext;
 const model: ModelInfo = {
@@ -38,6 +39,35 @@ afterEach(() => {
 });
 
 describe("windline-devin CLI", () => {
+  it("uses injected menu prompts and cancels without running provider actions", async () => {
+    const out: string[] = [];
+    const prompts: CliPrompts = {
+      async select<T extends string>(_message: string, options: readonly { value: T }[]) {
+        expect(options.map((option) => String(option.value))).toContain("models");
+        return "models" as T;
+      },
+      async multiselect() { return []; },
+      async text() { return ""; },
+      async password() { return ""; },
+      async confirm() { return false; },
+    };
+    const cli = createPluginCliHost({ interactive: true, io: { out: (line) => out.push(line), err: () => {} }, prompts });
+    expect(await resolveDevinCliArgs([], cli)).toEqual(["models"]);
+
+    let calls = 0;
+    const run = registerCli(context, {
+      async status() { calls++; return {}; }, async login() { calls++; },
+      async logout() { calls++; }, async models() { calls++; return [model]; },
+    });
+    expect(await run(["models"], cli)).toBe(0);
+    expect(calls).toBe(1);
+    expect(out.join("\n")).toContain("swe-2-1-low");
+
+    const cancelled = { ...cli, async browseMenu() { return undefined; } } as PluginCliHost;
+    expect(await resolveDevinCliArgs([], cancelled)).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+
   it("prints help without invoking provider actions", async () => {
     capture();
     let called = false;

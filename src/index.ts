@@ -1,6 +1,6 @@
 import type { InferenceScopeProvider, PluginContext, PluginRunInvocation } from "@windline/sdk";
 import { authStatus, runAuthCommand } from "./auth.js";
-import { registerCli } from "./cli.js";
+import { registerCli, resolveDevinCliArgs } from "./cli.js";
 import { validateDevinConfig, type DevinConfig } from "./config.js";
 import { DevinRuntime } from "./runtime.js";
 
@@ -100,7 +100,7 @@ export default {
       console.error("windline-devin has not finished initializing.");
       return 1;
     }
-    const { context, args } = invocation;
+    const { context, args, cli } = invocation;
     const readConfig = () => context.config.get() as DevinConfig;
     const runCli = registerCli(context, {
       status: () => authStatus(context, readConfig()),
@@ -108,6 +108,10 @@ export default {
       logout: () => runAuthCommand(context, readConfig(), "logout"),
       models: () => current.cliModels(),
     });
-    return current.login.cli(args, () => runCli(args));
+    let selectedArgs: readonly string[] | undefined;
+    try { selectedArgs = await resolveDevinCliArgs(args, cli); }
+    catch (error) { return cli?.printError(error) ?? 1; }
+    if (!selectedArgs) return 0;
+    return current.login.cli(selectedArgs, () => runCli(selectedArgs!, cli));
   },
 };
