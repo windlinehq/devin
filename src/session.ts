@@ -17,11 +17,14 @@ import {
   compatibilityKey,
   entriesBeforeInput,
   missedHistory,
+  missedHistoryForResumed,
   type SessionRecord,
 } from "./session-cache.js";
 
 export const DEFAULT_SESSION_CACHE_TTL_DAYS = 30;
+const AUTO_PRUNE_INTERVAL_MS = 5 * 60_000;
 const sessionLockTails = new Map<string, Promise<void>>();
+const lastPrunedAt = new Map<string, number>();
 
 export { DEVIN_PROVIDER, SessionCache, canResume, compatibilityKey, missedHistory };
 export { canonicalDataDir } from "./session-cache.js";
@@ -80,7 +83,11 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
   const releaseSessionLock = await acquireSessionLock(`${cache.directory}\u0000${handoff.sessionId}`, opts.signal);
   try {
     const invalidate = () => cache.delete(handoff.sessionId).catch(() => args.warn?.("Session cache invalidation failed."));
-    await cache.prune().catch(() => args.warn?.("Session cache pruning failed."));
+    const now = Date.now();
+    if (now - (lastPrunedAt.get(cache.directory) ?? 0) >= AUTO_PRUNE_INTERVAL_MS) {
+      lastPrunedAt.set(cache.directory, now);
+      await cache.prune().catch(() => args.warn?.("Session cache pruning failed."));
+    }
     const content = await turnContent(req, opts);
     const systemPromptHash = hash([
       WINDLINE_SYSTEM_INSTRUCTIONS,
@@ -102,7 +109,7 @@ export async function prepareTurn(args: PrepareTurnArgs): Promise<PreparedTurn> 
     const resumedRecord = baseRecord && canResume(baseRecord, handoff, compatibility) ? baseRecord : undefined;
     if (baseRecord && !resumedRecord) await invalidate();
     const contextWindow = isContextWindow(resumedRecord?.contextWindow) ? resumedRecord.contextWindow : args.contextWindow;
-    const historyToSend = missedHistory(resumedRecord, handoff, compatibility);
+    const historyToSend = missedHistoryForResumed(resumedRecord, handoff);
     const historyOptions = {
       tokenCap: args.config?.handoffTokenCap,
       contextWindow,
@@ -222,13 +229,14 @@ function mergeCoverage(args: {
   if (args.inputIndex < 0) throw inferenceError("invalid_request", "The handoff input entry is missing.");
   const existing = new Map((args.previous?.coverage ?? []).map((item) => [item.id, item]));
   const included = new Set(args.selected.included.map((entry) => entry.id));
+  const servedSet = new Set(args.previous?.served ?? []);
   const result = [...(args.previous?.coverage ?? [])];
 
   for (let index = 0; index < args.inputIndex; index += 1) {
     const entry = args.handoff.entries[index]!;
     if (existing.has(entry.id)) continue;
     const servedByThisProvider = entry.origin?.provider === args.provider && typeof entry.origin.runId === "string" &&
-      (args.previous?.served ?? []).includes(entry.origin.runId);
+      servedSet.has(entry.origin.runId);
     result.push({ id: entry.id, hash: entry.hash, imported: servedByThisProvider || included.has(entry.id) });
   }
   // turnContent sends every queued user entry from the current input boundary onward.

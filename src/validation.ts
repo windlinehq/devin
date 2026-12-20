@@ -20,7 +20,16 @@ const UNSUPPORTED_DRAFT_2020_KEYWORDS = new Set([
   "unevaluatedProperties",
 ]);
 const MIME_TYPE = /^[\w.+-]+\/[\w.+-]+$/;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_CHAR = new Uint8Array(128);
+for (let c = 65; c <= 90; c++) BASE64_CHAR[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++) BASE64_CHAR[c] = 1; // a-z
+for (let c = 48; c <= 57; c++) BASE64_CHAR[c] = 1; // 0-9
+BASE64_CHAR[43] = 1; // +
+BASE64_CHAR[47] = 1; // /
+
+const sharedAjv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+const MAX_SCHEMA_CACHE_ENTRIES = 512;
+const schemaValidatorCache = new Map<string, (value: unknown) => boolean>();
 
 function invalidRequest(): never {
   throw new DevinError("invalid_request", "The inference request is malformed.");
@@ -35,7 +44,20 @@ function isString(value: unknown): value is string {
 }
 
 function isBase64(value: unknown): value is string {
-  return typeof value === "string" && BASE64.test(value);
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let end = len;
+  if (value.charCodeAt(len - 1) === 61) {
+    end = len - 1;
+    if (value.charCodeAt(len - 2) === 61) end = len - 2;
+  }
+  for (let i = 0; i < end; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 128 || BASE64_CHAR[code] !== 1) return false;
+  }
+  return true;
 }
 
 function isMimeType(value: unknown): value is string {
@@ -111,14 +133,18 @@ function validateMessagePart(value: unknown, handoff: boolean): void {
   }
 }
 
-function validateToolSpecs(value: unknown): asserts value is InferenceToolSpec[] {
+function validateToolSpecs(
+  value: unknown,
+  validators?: Map<string, (value: unknown) => boolean>,
+): asserts value is InferenceToolSpec[] {
   if (!Array.isArray(value)) invalidRequest();
   const names = new Set<string>();
   for (const spec of value) {
     if (!isObject(spec) || !isString(spec.name) || names.has(spec.name) || typeof spec.description !== "string" || !isObject(spec.inputSchema)) invalidRequest();
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(spec.name)) invalidRequest();
     names.add(spec.name);
-    compileSchema(spec.inputSchema);
+    const validate = compileSchema(spec.inputSchema);
+    validators?.set(spec.name, validate);
   }
 }
 
@@ -206,10 +232,14 @@ function validatePlainMessages(value: unknown): void {
   }
 }
 
-export function validateRequest(value: unknown, options: InferenceRunOptions = {}): asserts value is InferenceRunRequest {
+export function validateRequest(
+  value: unknown,
+  options: InferenceRunOptions = {},
+  toolValidators?: Map<string, (value: unknown) => boolean>,
+): asserts value is InferenceRunRequest {
   if (!isObject(value) || !isString(value.model) || !value.model.trim()) invalidRequest();
   const toolSpecs = readToolSpecs(options.tools);
-  validateToolSpecs(toolSpecs);
+  validateToolSpecs(toolSpecs, toolValidators);
   if (Boolean(value.messages) === Boolean(value.handoff)) invalidRequest();
   if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
   if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
@@ -230,10 +260,45 @@ export function validateRequest(value: unknown, options: InferenceRunOptions = {
   }
 }
 
+export function validateEditableFields(value: {
+  model?: unknown;
+  effort?: unknown;
+  fast?: unknown;
+  maxOutputTokens?: unknown;
+}): void {
+  if (!isString(value.model) || !value.model.trim()) invalidRequest();
+  if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
+  if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
+  if (value.fast !== undefined && typeof value.fast !== "boolean") invalidRequest();
+}
+
 export function compileSchema(schema: Record<string, unknown>): (value: unknown) => boolean {
+  let key: string | undefined;
   try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
+    key = JSON.stringify(schema);
+  } catch {
+    key = undefined;
+  }
+  if (key !== undefined) {
+    const cached = schemaValidatorCache.get(key);
+    if (cached !== undefined) {
+      schemaValidatorCache.delete(key);
+      schemaValidatorCache.set(key, cached);
+      return cached;
+    }
+  }
+  const isolated = key === undefined || key.includes('"$id"') || key.includes('"$dynamicAnchor"');
+  const ajv = isolated ? new Ajv2020({ allErrors: false, strict: false, validateFormats: false }) : sharedAjv;
+  try {
+    const validator = ajv.compile(schema);
+    if (key !== undefined) {
+      if (schemaValidatorCache.size >= MAX_SCHEMA_CACHE_ENTRIES) {
+        const oldest = schemaValidatorCache.keys().next().value;
+        if (oldest !== undefined) schemaValidatorCache.delete(oldest);
+      }
+      schemaValidatorCache.set(key, validator);
+    }
+    return validator;
   } catch {
     throw new DevinError("invalid_request", "The supplied JSON Schema 2020-12 document is invalid.");
   }

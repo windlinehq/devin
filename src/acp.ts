@@ -165,7 +165,8 @@ export class AcpTransport {
   }
 
   private readLine(line: string): void {
-    if (Buffer.byteLength(line, "utf8") > (this.options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES)) {
+    const maxLineBytes = this.options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+    if (line.length * 3 > maxLineBytes && Buffer.byteLength(line, "utf8") > maxLineBytes) {
       this.fail(new DevinError("provider_unavailable", "Devin ACP sent an oversized response.", true));
       try { this.child.kill("SIGTERM"); } catch { /* The process may already have exited. */ }
       return;

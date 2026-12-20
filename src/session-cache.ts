@@ -170,41 +170,64 @@ export function compatibilityKey(args: {
 /** True only when all cached coverage still matches ordered canonical history. */
 export function canResume(record: SessionRecord, handoff: ContextHandoff, compatibility: string): boolean {
   try {
-    if (!isRecordShape(record) || record.compatibility !== compatibility || !isHandoffShape(handoff) || !validInputBoundary(handoff)) return false;
+    if (!isRecordShape(record) || record.compatibility !== compatibility || !isHandoffShape(handoff)) return false;
     const positions = new Map<string, { index: number; hash: string }>();
     for (let index = 0; index < handoff.entries.length; index += 1) {
       const entry = handoff.entries[index]!;
       if (positions.has(entry.id)) return false;
       positions.set(entry.id, { index, hash: entry.hash });
     }
+    const inputIndex = handoff.input ? (positions.get(handoff.input.fromEntryId)?.index ?? -1) : -1;
+    if (handoff.input && inputIndex < 0) return false;
+
+    const coverageIndex = new Map<string, number>();
+    const coverageHash = new Map<string, string>();
+    for (let i = 0; i < record.coverage.length; i += 1) {
+      const covered = record.coverage[i]!;
+      if (coverageIndex.has(covered.id)) return false;
+      coverageIndex.set(covered.id, i);
+      coverageHash.set(covered.id, covered.hash);
+    }
+
+    const compactionKeys = buildCompactionKeys(record);
+    const leading = handoff.entries[0];
+    const leadingMatchesOwnCompaction = leading ? matchingOwnCompactionKeys(compactionKeys, leading) : false;
+    let maxCompactionBoundaryIndex = -1;
+    if (leading && leadingMatchesOwnCompaction) {
+      for (const part of leading.parts) {
+        if (part.type !== "compaction") continue;
+        const boundaryIndex = coverageIndex.get(part.coversThroughMessageId);
+        if (boundaryIndex !== undefined && boundaryIndex > maxCompactionBoundaryIndex) {
+          maxCompactionBoundaryIndex = boundaryIndex;
+        }
+      }
+    }
 
     let lastIndex = -1;
-    const coveredIds = new Set<string>();
-    for (const covered of record.coverage) {
-      if (coveredIds.has(covered.id)) return false;
-      coveredIds.add(covered.id);
+    for (let i = 0; i < record.coverage.length; i += 1) {
+      const covered = record.coverage[i]!;
       const current = positions.get(covered.id);
       if (!current) {
-        if (wasCoveredByOwnCompaction(record, handoff.entries, covered.id)) continue;
+        if (i <= maxCompactionBoundaryIndex) continue;
         return false;
       }
       if (current.hash !== covered.hash || current.index <= lastIndex) return false;
       lastIndex = current.index;
     }
 
-    const inputIndex = handoff.input ? handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId) : -1;
     if (lastIndex >= 0 && inputIndex <= lastIndex) return false;
+    const servedSet = new Set(record.served);
     for (let index = 0; index < lastIndex; index += 1) {
       const entry = handoff.entries[index]!;
-      if (coveredIds.has(entry.id) || wasServedByDevin(record, entry) || matchingOwnCompaction(record, entry)) continue;
+      if (coverageHash.has(entry.id) || wasServedByDevinSet(servedSet, entry) || matchingOwnCompactionKeys(compactionKeys, entry)) continue;
       return false;
     }
     for (let index = 0; index < handoff.entries.length; index += 1) {
       const entry = handoff.entries[index]!;
       for (const part of entry.parts) {
         if (part.type !== "compaction") continue;
-        const covered = record.coverage.some((item) => item.id === entry.id && item.hash === entry.hash);
-        if (!covered && (index !== 0 || !matchingOwnCompaction(record, entry))) return false;
+        const covered = coverageHash.get(entry.id) === entry.hash;
+        if (!covered && (index !== 0 || !leadingMatchesOwnCompaction)) return false;
       }
     }
     return true;
@@ -218,8 +241,22 @@ export function missedHistory(record: SessionRecord | undefined, handoff: Contex
   if (!isHandoffShape(handoff) || !validInputBoundary(handoff)) return [];
   const prior = entriesBeforeInput(handoff).filter(isImportableEntry);
   if (!record || !compatibility || !canResume(record, handoff, compatibility)) return prior;
+  return filterMissedHistory(record, prior);
+}
+
+/** Internal fast path when the caller has already verified `canResume(record, handoff, compatibility)`. */
+export function missedHistoryForResumed(record: SessionRecord | undefined, handoff: ContextHandoff): HandoffEntry[] {
+  if (!isHandoffShape(handoff) || !validInputBoundary(handoff)) return [];
+  const prior = entriesBeforeInput(handoff).filter(isImportableEntry);
+  if (!record) return prior;
+  return filterMissedHistory(record, prior);
+}
+
+function filterMissedHistory(record: SessionRecord, prior: HandoffEntry[]): HandoffEntry[] {
   const covered = new Set(record.coverage.map((entry) => entry.id));
-  return prior.filter((entry) => !covered.has(entry.id) && !wasServedByDevin(record, entry) && !matchingOwnCompaction(record, entry));
+  const servedSet = new Set(record.served);
+  const compactionKeys = buildCompactionKeys(record);
+  return prior.filter((entry) => !covered.has(entry.id) && !wasServedByDevinSet(servedSet, entry) && !matchingOwnCompactionKeys(compactionKeys, entry));
 }
 
 export function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
@@ -233,25 +270,28 @@ export function isImportableEntry(entry: HandoffEntry): boolean {
     part.type === "compaction" && typeof part.summary === "string" && part.summary.length > 0);
 }
 
-function wasServedByDevin(record: SessionRecord, entry: HandoffEntry): boolean {
-  return entry.origin?.provider === DEVIN_PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId);
+function wasServedByDevinSet(servedSet: ReadonlySet<string>, entry: HandoffEntry): boolean {
+  return entry.origin?.provider === DEVIN_PROVIDER && typeof entry.origin.runId === "string" && servedSet.has(entry.origin.runId);
 }
 
-function matchingOwnCompaction(record: SessionRecord, entry: HandoffEntry): boolean {
+function compactionKey(coversThroughMessageId: string, summary: string | null | undefined): string {
+  return `${coversThroughMessageId}\u0000${summary === undefined || summary === null ? "0" : `1:${summary}`}`;
+}
+
+function buildCompactionKeys(record: SessionRecord): Set<string> {
+  const keys = new Set<string>();
+  for (const report of record.compactions) {
+    if (report.owner === "harness" && report.provider === DEVIN_PROVIDER) {
+      keys.add(compactionKey(report.coversThroughMessageId, report.summary));
+    }
+  }
+  return keys;
+}
+
+function matchingOwnCompactionKeys(compactionKeys: ReadonlySet<string>, entry: HandoffEntry): boolean {
+  if (compactionKeys.size === 0) return false;
   return entry.parts.some((part) => part.type === "compaction" && part.owner === "harness" && part.provider === DEVIN_PROVIDER &&
-    record.compactions.some((report) => report.owner === "harness" && report.provider === DEVIN_PROVIDER &&
-      report.coversThroughMessageId === part.coversThroughMessageId && (report.summary ?? null) === (part.summary ?? null)));
-}
-
-function wasCoveredByOwnCompaction(record: SessionRecord, entries: HandoffEntry[], missingId: string): boolean {
-  const coveredIndex = record.coverage.findIndex((entry) => entry.id === missingId);
-  const leading = entries[0];
-  if (coveredIndex < 0 || !leading || !matchingOwnCompaction(record, leading)) return false;
-  return leading.parts.some((part) => {
-    if (part.type !== "compaction") return false;
-    const boundaryIndex = record.coverage.findIndex((entry) => entry.id === part.coversThroughMessageId);
-    return boundaryIndex >= 0 && coveredIndex <= boundaryIndex;
-  });
+    compactionKeys.has(compactionKey(part.coversThroughMessageId, part.summary)));
 }
 
 function validInputBoundary(handoff: ContextHandoff): boolean {
@@ -335,12 +375,14 @@ async function isSafeDirectory(path: string): Promise<boolean> {
 
 async function isSafeDirectoryChain(path: string): Promise<boolean> {
   const parts = resolve(path).split("/").filter(Boolean);
+  const paths: string[] = [];
   let current = "/";
   for (const part of parts) {
     current = join(current, part);
-    if (!(await isSafeDirectory(current))) return false;
+    paths.push(current);
   }
-  return true;
+  const results = await Promise.all(paths.map(isSafeDirectory));
+  return results.every(Boolean);
 }
 
 function ignoreMissing(error: unknown): void {

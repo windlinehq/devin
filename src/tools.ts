@@ -1,13 +1,13 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import Ajv2020 from "ajv/dist/2020.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { InferenceStreamEvent, InferenceToolBridge, InferenceToolSpec, ToolResult } from "@windline/sdk";
 import { DevinError } from "./errors.js";
+import { compileSchema } from "./validation.js";
 
 type RunEventCallback = (event: InferenceStreamEvent) => void;
 type Validator = (value: unknown) => boolean;
@@ -29,14 +29,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function compileValidator(schema: Record<string, unknown>): Validator {
   try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
+    return compileSchema(schema);
   } catch {
     throw new DevinError("invalid_request", "A Windline tool has an invalid JSON Schema.");
   }
 }
 
-function snapshotTools(bridge: InferenceToolBridge, readOnlyTools?: readonly string[]): Map<string, RegisteredTool> {
+function snapshotTools(
+  bridge: InferenceToolBridge,
+  readOnlyTools?: readonly string[],
+  precompiledValidators?: ReadonlyMap<string, Validator>,
+): Map<string, RegisteredTool> {
   let listed: InferenceToolSpec[];
   try {
     listed = bridge.list();
@@ -73,7 +76,7 @@ function snapshotTools(bridge: InferenceToolBridge, readOnlyTools?: readonly str
     } catch {
       throw new DevinError("invalid_request", `Windline tool ${tool.name} has a schema that cannot be copied.`);
     }
-    const validate = compileValidator(spec.inputSchema);
+    const validate = precompiledValidators?.get(spec.name) ?? compileValidator(spec.inputSchema);
     if (allowedNames !== undefined && !allowedNames.has(tool.name)) continue;
     tools.set(spec.name, { spec, validate });
   }
@@ -209,10 +212,11 @@ export async function openToolBridge(
   signal: AbortSignal,
   emit: RunEventCallback,
   readOnlyTools?: readonly string[],
+  precompiledValidators?: ReadonlyMap<string, Validator>,
 ): Promise<OpenToolBridgeResult> {
   if (signal.aborted) throw new DevinError("cancelled", "Opening the Windline tool bridge was cancelled.");
 
-  const tools = snapshotTools(bridge, readOnlyTools);
+  const tools = snapshotTools(bridge, readOnlyTools, precompiledValidators);
   const token = randomBytes(32).toString("hex");
   const closeController = new AbortController();
   const activeCalls = new Set<Promise<CallToolResult>>();

@@ -29,7 +29,7 @@ import { OBSERVED_NATIVE_TOOLS, retainedTools } from "./native.js";
 import { getDevinRuntimeOptions, validateDevinConfig, type DevinConfig } from "./config.js";
 import { prepareTurn } from "./session.js";
 import { openToolBridge } from "./tools.js";
-import { isObject, readToolSpecs, validateRequest } from "./validation.js";
+import { isObject, readToolSpecs, validateEditableFields, validateRequest } from "./validation.js";
 import { resolveAuth } from "./auth.js";
 
 const PROVIDER = "windline-devin";
@@ -183,7 +183,15 @@ function usageFrom(value: unknown, updateMeta?: AcpRecord): TokenUsage | undefin
 }
 
 function sameUsage(left: TokenUsage | undefined, right: TokenUsage | undefined): boolean {
-  return jsonRecord(left) === jsonRecord(right);
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.inputTokens === right.inputTokens
+    && left.outputTokens === right.outputTokens
+    && left.reasoningTokens === right.reasoningTokens
+    && left.cacheReadTokens === right.cacheReadTokens
+    && left.cacheWriteTokens === right.cacheWriteTokens
+    && left.contextTokens === right.contextTokens
+    && left.contextWindow === right.contextWindow;
 }
 
 function safePromptContent(value: unknown): AcpContent[] {
@@ -270,6 +278,7 @@ type RuntimeDependencies = {
     signal: AbortSignal,
     emit: (event: InferenceStreamEvent) => void,
     readOnlyTools?: readonly string[],
+    precompiledValidators?: ReadonlyMap<string, (value: unknown) => boolean>,
   ) => ReturnType<typeof openToolBridge>;
   transportFactory: (options: AcpTransportOptions) => DevinSessionTransport;
 };
@@ -283,6 +292,12 @@ export class DevinRuntime {
   private removeConfigListener?: () => void;
   private closed = false;
   private modelCache?: ModelCache;
+  private scopeProvider?: InferenceScopeProvider;
+  private readonly inFlightModels = new Map<string, {
+    promise: Promise<ModelInfo[]>;
+    controller: AbortController;
+    waiters: number;
+  }>();
   private readonly controllers = new Set<AbortController>();
   private readonly transports = new Set<DevinSessionTransport>();
   private readonly activeRuns = new Set<Promise<InferenceRunResult>>();
@@ -313,6 +328,8 @@ export class DevinRuntime {
     this.removeConfigListener?.();
     this.removeConfigListener = undefined;
     this.modelCache = undefined;
+    for (const entry of this.inFlightModels.values()) entry.controller.abort();
+    this.inFlightModels.clear();
     const activeRuns = [...this.activeRuns];
     for (const controller of this.controllers) controller.abort();
     await Promise.allSettled([...this.transports].map((transport) => transport.close()));
@@ -331,7 +348,7 @@ export class DevinRuntime {
   }
 
   scope(): InferenceScopeProvider {
-    return {
+    return this.scopeProvider ??= {
       getCapabilities: (call) => this.getCapabilities(call),
       listModels: (call) => this.listModels(call),
       run: (call, req, options) => this.run(call, req, options),
@@ -378,6 +395,7 @@ export class DevinRuntime {
     this.requirePermission(call, inferencePermissions.modelsRead);
     const settings = getDevinRuntimeOptions(this.config);
     const { minimizeNativeTools, disabledTools } = settings;
+    const disabledToolSet = new Set(disabledTools);
     return {
       provider: PROVIDER,
       label: "Devin CLI (ACP)",
@@ -390,7 +408,7 @@ export class DevinRuntime {
       unmediatedNativeTools: OBSERVED_NATIVE_TOOLS.map((name) => ({
         name,
         canDisable: !retainedTools.has(name),
-        enabledByDefault: retainedTools.has(name) || (!minimizeNativeTools && !disabledTools.includes(name)),
+        enabledByDefault: retainedTools.has(name) || (!minimizeNativeTools && !disabledToolSet.has(name)),
       })),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
@@ -419,11 +437,60 @@ export class DevinRuntime {
   private async getModels(auth: Awaited<ReturnType<typeof resolveAuth>>, signal?: AbortSignal): Promise<ModelInfo[]> {
     const now = Date.now();
     if (this.modelCache?.fingerprint === auth.fingerprint && this.modelCache.expiresAt > now) return this.modelCache.models;
-    const models = await this.dependencies.fetchModels(auth, signal);
-    if (!signal?.aborted && !this.closed) {
-      this.modelCache = { fingerprint: auth.fingerprint, expiresAt: now + MODEL_CACHE_TTL_MS, models };
+    if (signal?.aborted) return [];
+
+    let entry = this.inFlightModels.get(auth.fingerprint);
+    if (!entry) {
+      const fetchController = new AbortController();
+      const fetchPromise = this.dependencies.fetchModels(auth, fetchController.signal).then((models) => {
+        if (!fetchController.signal.aborted && !this.closed) {
+          this.modelCache = { fingerprint: auth.fingerprint, expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models };
+        }
+        return models;
+      });
+      entry = { promise: fetchPromise, controller: fetchController, waiters: 0 };
+      this.inFlightModels.set(auth.fingerprint, entry);
+      const currentEntry = entry;
+      void fetchPromise.then(
+        () => { if (this.inFlightModels.get(auth.fingerprint) === currentEntry) this.inFlightModels.delete(auth.fingerprint); },
+        () => { if (this.inFlightModels.get(auth.fingerprint) === currentEntry) this.inFlightModels.delete(auth.fingerprint); },
+      );
     }
-    return models;
+
+    const activeEntry = entry;
+    activeEntry.waiters += 1;
+    if (!signal) {
+      try {
+        return await activeEntry.promise;
+      } finally {
+        activeEntry.waiters -= 1;
+      }
+    }
+    if (signal.aborted) {
+      activeEntry.waiters -= 1;
+      if (activeEntry.waiters === 0) activeEntry.controller.abort();
+      return [];
+    }
+    return await new Promise<ModelInfo[]>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return false;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        activeEntry.waiters -= 1;
+        return true;
+      };
+      const onAbort = () => {
+        if (!done()) return;
+        if (activeEntry.waiters === 0) activeEntry.controller.abort();
+        resolvePromise([]);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      activeEntry.promise.then(
+        (models) => { if (done()) resolvePromise(models); },
+        (error) => { if (done()) rejectPromise(error); },
+      );
+    });
   }
 
   private run(call: CallInfo, original: InferenceRunRequest, options: InferenceRunOptions = {}): Promise<InferenceRunResult> {
@@ -467,7 +534,8 @@ export class DevinRuntime {
       const validatedOptions: InferenceRunOptions = fullToolBridge
         ? { ...options, tools: fullToolBridge }
         : options;
-      validateRequest(original, validatedOptions);
+      const toolValidators = new Map<string, (value: unknown) => boolean>();
+      validateRequest(original, validatedOptions, toolValidators);
       const settings = getDevinRuntimeOptions(config);
       const exposedToolSpecs = this.filterTools(registeredToolSpecs, settings.readOnlyTools);
       const exposedToolBridge: InferenceToolBridge | undefined = fullToolBridge
@@ -499,10 +567,10 @@ export class DevinRuntime {
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
-          validateRequest(effective, validatedOptions);
+          validateEditableFields(effective);
           if (effective.outputSchema !== undefined) throw new DevinError("invalid_request", "Devin ACP does not support structured output.");
           if (effective.maxOutputTokens !== undefined) throw new DevinError("invalid_request", "Devin ACP does not expose a max output token setting.");
-          result = await this.login.use(() => this.executeRun(call, effective, executionOptions, exposedToolSpecs, settings, config));
+          result = await this.login.use(() => this.executeRun(call, effective, executionOptions, exposedToolSpecs, toolValidators, settings, config));
         } catch (error) {
           const mapped = toInferenceError(error, options.signal?.aborted);
           result = mapped.code === "cancelled"
@@ -539,10 +607,14 @@ export class DevinRuntime {
     req: InferenceRunRequest,
     options: InferenceRunOptions,
     toolSpecs: InferenceToolSpec[],
+    toolValidators: ReadonlyMap<string, (value: unknown) => boolean>,
     settings: ReturnType<typeof getDevinRuntimeOptions>,
     config: DevinConfig,
   ): Promise<InferenceRunResult> {
     const { minimizeNativeTools, disabledTools, readOnlyTools } = settings;
+    const disabledToolSet = new Set(disabledTools);
+    const mcpToolByMetaName = new Map<string, string>();
+    for (const spec of toolSpecs) mcpToolByMetaName.set(`mcp__windline__${spec.name}`, spec.name);
     let cleanupProfile: (() => Promise<void>) | undefined;
     const controller = new AbortController();
     this.controllers.add(controller);
@@ -620,14 +692,10 @@ export class DevinRuntime {
       const eventType = asString(meta["cognition.ai/eventType"]);
       const inferenceName = asString(meta["cognition.ai/inferenceToolName"]);
       const toolName = asString(meta["cognition.ai/toolName"]);
-      if (!callId || eventType !== "mcp_tool_call" || !inferenceName || !toolName) return undefined;
-      for (const spec of toolSpecs) {
-        const expected = `mcp__windline__${spec.name}`;
-        if (inferenceName === expected && toolName === expected) {
-          return { callId, name: spec.name, metadataName: expected };
-        }
-      }
-      return undefined;
+      if (!callId || eventType !== "mcp_tool_call" || !inferenceName || inferenceName !== toolName) return undefined;
+      const name = mcpToolByMetaName.get(inferenceName);
+      if (!name) return undefined;
+      return { callId, name, metadataName: inferenceName };
     };
 
     const handleNotification = (method: string, params: AcpRecord): void => {
@@ -719,7 +787,7 @@ export class DevinRuntime {
       if (!callId?.trim() || !rule?.trim() || controller.signal.aborted || this.closed) return permissionResponse(params, false);
       if (mcpCalls.has(callId)) return permissionResponse(params, mcpCalls.get(callId) === rule);
       const nativeCall = nativeCalls.get(callId);
-      if (minimizeNativeTools || !nativeCall?.permissionRule || disabledTools.some((name) => name === nativeCall.name || name === nativeCall.permissionRule) ||
+      if (minimizeNativeTools || !nativeCall?.permissionRule || disabledToolSet.has(nativeCall.name) || disabledToolSet.has(nativeCall.permissionRule) ||
         !isObject(nativeCall.input) || rule !== nativeCall.permissionRule || nativePermissionDecisions.has(callId) || !options.requestApproval) {
         return permissionResponse(params, false);
       }
@@ -747,9 +815,14 @@ export class DevinRuntime {
       }, settings.additionalDisabledTools.length > 0);
       cleanupProfile = auth.cleanupProfile;
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const originalWorkspace = await this.resolveWorkspace(req.workspaceDir, auth.cwd);
-      if (controller.signal.aborted) return { reason: "cancelled", text: "" };
-      const models = await this.getModels(auth, controller.signal);
+      const [workspaceResult, modelsResult] = await Promise.allSettled([
+        this.resolveWorkspace(req.workspaceDir, auth.cwd),
+        this.getModels(auth, controller.signal),
+      ]);
+      if (workspaceResult.status === "rejected") throw workspaceResult.reason;
+      if (modelsResult.status === "rejected") throw modelsResult.reason;
+      const originalWorkspace = workspaceResult.value;
+      const models = modelsResult.value;
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       const resolvedModel = this.dependencies.resolveModel(models, req);
       const model = models.find((item) => item.id === resolvedModel.id);
@@ -761,10 +834,7 @@ export class DevinRuntime {
       const effectiveRequest: InferenceRunRequest = { ...req, model: resolvedModel.id, workspaceDir: originalWorkspace };
 
       const toolBridgeInput = options.tools && toolSpecs.length > 0 ? options.tools : undefined;
-      if (toolBridgeInput) {
-        toolBridge = await this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, readOnlyTools);
-      }
-      prepared = await this.dependencies.prepareTurn({
+      const prepareTurnArgs = {
         warn: (message: string) => this.warn(message),
         dataDir: this.context!.dataDir,
         cwd: originalWorkspace,
@@ -780,7 +850,20 @@ export class DevinRuntime {
           handoffTokenCap: settings.handoffTokenCap,
           sessionCacheTtlDays: settings.sessionCacheTtlDays,
         },
-      });
+      };
+      if (toolBridgeInput) {
+        const [bridgeResult, preparedResult] = await Promise.allSettled([
+          this.dependencies.openToolBridge(toolBridgeInput, controller.signal, publish, readOnlyTools, toolValidators),
+          this.dependencies.prepareTurn(prepareTurnArgs),
+        ]);
+        if (bridgeResult.status === "fulfilled") toolBridge = bridgeResult.value;
+        if (preparedResult.status === "fulfilled") prepared = preparedResult.value;
+        if (bridgeResult.status === "rejected") throw bridgeResult.reason;
+        if (preparedResult.status === "rejected") throw preparedResult.reason;
+        prepared = preparedResult.value;
+      } else {
+        prepared = await this.dependencies.prepareTurn(prepareTurnArgs);
+      }
       if (controller.signal.aborted) return { reason: "cancelled", text: "" };
       // Devin does not expose a per-session native tool registry through ACP.
       // Without the host callback, its own normal policy can still run tools

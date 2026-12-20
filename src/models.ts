@@ -272,9 +272,9 @@ export function resolveModel(models: readonly ModelInfo[], req: ModelRequest): R
   const requested = typeof req.model === "string" ? req.model.trim() : "";
   if (!requested) throw resolveFailure("invalid_request", "A Devin model must be selected.");
 
-  const exact = models.find((model) => normalized(model.id) === normalized(requested));
-  const aliases = familyAliases(models);
-  const familyUid = exact ? modelFamily(exact) : aliases.get(normalized(requested));
+  const normalizedRequested = normalized(requested);
+  const exact = models.find((model) => normalized(model.id) === normalizedRequested);
+  const familyUid = exact ? modelFamily(exact) : familyAliases(models).get(normalizedRequested);
   const familyModels = familyUid ? models.filter((model) => modelFamily(model) === familyUid) : [];
   if (!familyUid || familyModels.length === 0) {
     throw resolveFailure("model_not_found", `Devin model ${requested} is unavailable.`);
