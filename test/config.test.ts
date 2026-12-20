@@ -21,7 +21,7 @@ function provider<T extends object>(scope: object): T {
 function makeConfigHandle(initial: ConfigRecord) {
   let current = structuredClone(initial);
   const listeners = new Set<(next: ConfigRecord, previous: ConfigRecord) => void | Promise<void>>();
-  const config: ConfigHandle = {
+  const config: Partial<ConfigHandle> = {
     get: () => current,
     onChange(listener) {
       listeners.add(listener);
