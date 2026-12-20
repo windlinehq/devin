@@ -73,9 +73,11 @@ async function ensureDirectory(path: string, physicalRoot: string): Promise<stri
   if (!isWithin(physicalRoot, canonicalPath)) throw privateDirectoryError();
 
   try {
-    if ((stat.mode & 0o077) !== 0) await chmod(path, 0o700);
-    const afterChmod = await lstat(path);
-    if (!afterChmod.isDirectory() || afterChmod.isSymbolicLink()) throw privateDirectoryError();
+    if ((stat.mode & 0o077) !== 0) {
+      await chmod(path, 0o700);
+      const afterChmod = await lstat(path);
+      if (!afterChmod.isDirectory() || afterChmod.isSymbolicLink()) throw privateDirectoryError();
+    }
   } catch (error) {
     if (error instanceof DevinError) throw error;
     throw privateDirectoryError();
@@ -102,14 +104,16 @@ async function prepareDirectories(context: PluginContext) {
   }
 
   const child = async (base: string, name: string) => ensureDirectory(join(base, name), physicalRoot);
-  const home = await child(root, "home");
-  const data = await child(root, "data");
-  const config = await child(root, "config");
-  const cache = await child(root, "cache");
-  const state = await child(root, "state");
-  const runtime = await child(root, "runtime");
-  const temporary = await child(root, "tmp");
-  const cwd = await child(root, "work");
+  const [home, data, config, cache, state, runtime, temporary, cwd] = await Promise.all([
+    child(root, "home"),
+    child(root, "data"),
+    child(root, "config"),
+    child(root, "cache"),
+    child(root, "state"),
+    child(root, "runtime"),
+    child(root, "tmp"),
+    child(root, "work"),
+  ]);
   const appData = await child(data, "devin");
 
   const environment: Record<string, string> = {
@@ -141,13 +145,19 @@ async function configureAgent(context: PluginContext, physicalRoot: string, sett
   try {
     await ensureDirectory(devinConfigDir, physicalRoot);
     let existing: Record<string, unknown> = {};
+    let existingRaw: string | undefined;
+    let existingSafe = false;
     try {
       const stat = await lstat(configPath);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw privateDirectoryError();
-      if ((stat.mode & 0o077) !== 0) await chmod(configPath, 0o600);
-      const parsed: unknown = JSON.parse(await readFile(configPath, "utf8"));
+      const modeUnsafe = (stat.mode & 0o077) !== 0;
+      if (modeUnsafe) await chmod(configPath, 0o600);
+      const raw = await readFile(configPath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw privateDirectoryError();
       existing = parsed as Record<string, unknown>;
+      existingRaw = raw;
+      existingSafe = !modeUnsafe;
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
     }
@@ -164,9 +174,27 @@ async function configureAgent(context: PluginContext, physicalRoot: string, sett
       // built-in tool classes that otherwise run without prompting.
       permissions: { ...oldPermissions, ask: [...new Set([...oldAsk, "read", "edit", "exec", "grep", "glob"])] },
     };
+    const desired = `${JSON.stringify(config, null, 2)}\n`;
+    // Keep the operator's subagent preference intact when switching back.
+    const override = settings.minimizeNativeTools ? join(devinConfigDir, "windline-minimal.json") : undefined;
+    if (!privateProfile) {
+      const targetPath = override ?? configPath;
+      if (targetPath === configPath) {
+        if (existingSafe && existingRaw === desired) return undefined;
+      } else {
+        try {
+          const targetStat = await lstat(targetPath);
+          if (targetStat.isFile() && !targetStat.isSymbolicLink() && targetStat.nlink === 1 && (targetStat.mode & 0o077) === 0) {
+            if ((await readFile(targetPath, "utf8")) === desired) return override;
+          }
+        } catch {
+          // Fall through to atomic write.
+        }
+      }
+    }
     temporaryPath = join(devinConfigDir, `.config-${randomBytes(12).toString("hex")}.tmp`);
     fileHandle = await open(temporaryPath, "wx", 0o600);
-    await fileHandle.writeFile(`${JSON.stringify(config, null, 2)}\n`, "utf8");
+    await fileHandle.writeFile(desired, "utf8");
     await fileHandle.sync();
     await fileHandle.close();
     fileHandle = undefined;
@@ -178,8 +206,6 @@ async function configureAgent(context: PluginContext, physicalRoot: string, sett
       temporaryPath = undefined;
       return profile;
     }
-    // Keep the operator's subagent preference intact when switching back.
-    const override = settings.minimizeNativeTools ? join(devinConfigDir, "windline-minimal.json") : undefined;
     await rename(temporaryPath, override ?? configPath);
     temporaryPath = undefined;
     return override;
@@ -215,12 +241,14 @@ async function configuredCredential(appData: string): Promise<{ configured: bool
 /** Build the only environment Devin subprocesses receive. Host auth, flags, config, and project state are omitted. */
 export async function resolveAuth(context: PluginContext, config: DevinConfig, privateProfile = false): Promise<AuthResolution> {
   const directories = await prepareDirectories(context);
-  const credential = await configuredCredential(directories.appData);
   const executable = config.devinPath ?? "devin";
   if (!executable.trim() || /[\u0000-\u001f\u007f]/.test(executable)) {
     throw new DevinError("invalid_request", "devinPath must name a Devin executable.", false);
   }
-  const agentConfigPath = await configureAgent(context, directories.physicalRoot, config, privateProfile);
+  const [credential, agentConfigPath] = await Promise.all([
+    configuredCredential(directories.appData),
+    configureAgent(context, directories.physicalRoot, config, privateProfile),
+  ]);
   return {
     environment: directories.environment,
     ...(privateProfile && agentConfigPath ? { cleanupProfile: () => unlink(agentConfigPath) } : {}),
@@ -263,8 +291,9 @@ function runProcess(
       return;
     }
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalBytes = 0;
     let outputTooLarge = false;
     let closed = false;
     let settled = false;
@@ -294,17 +323,17 @@ function runProcess(
     };
     const consume = (target: "stdout" | "stderr", chunk: Buffer | string) => {
       if (options.inheritStdio || outputTooLarge || settled) return;
-      const text = chunk.toString();
-      const next = target === "stdout" ? stdout + text : stderr + text;
-      if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) + Buffer.byteLength(text) > maxOutputBytes) {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxOutputBytes) {
         outputTooLarge = true;
-        stdout = "";
-        stderr = "";
+        stdoutChunks.length = 0;
+        stderrChunks.length = 0;
         reject(new DevinError("provider_error", "Devin returned output that was too large.", false));
         return;
       }
-      if (target === "stdout") stdout = next;
-      else stderr = next;
+      if (target === "stdout") stdoutChunks.push(buf);
+      else stderrChunks.push(buf);
     };
     const onAbort = () => reject(new DevinError("cancelled", "The Devin command was cancelled.", false));
 
@@ -327,6 +356,8 @@ function runProcess(
         return;
       }
       settled = true;
+      const stdout = stdoutChunks.length === 0 ? "" : Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = stderrChunks.length === 0 ? "" : Buffer.concat(stderrChunks).toString("utf8");
       resolvePromise({ code, stdout, stderr });
     });
 

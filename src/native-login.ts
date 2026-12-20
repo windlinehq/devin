@@ -101,9 +101,9 @@ export class NativeLogin {
               return;
             }
             if (current === undefined) return;
-            chmodSync(path, 0o600);
             if (!current) throw new Error("The isolated login is empty.");
             if (current !== original) {
+              chmodSync(path, 0o600);
               const next = await stageSecret(ctx, target, "native-login", current);
               try {
                 db.exec("DELETE FROM login");
@@ -114,8 +114,8 @@ export class NativeLogin {
                 throw error;
               }
               if (old) await removeSecret(ctx, old).catch(() => ctx.log("Previous login needs manual cleanup."));
+              if (read(path) !== current) throw new Error("The isolated login changed while saving.");
             }
-            if (read(path) !== current) throw new Error("The isolated login changed while saving.");
             unlinkSync(path);
           } catch (error) {
             ctx.log?.("Could not finish saving the isolated login. Check the private credential file and retry migrate-secrets.");
@@ -134,6 +134,7 @@ export class NativeLogin {
 
 type Session = { finish(logout: boolean): Promise<void> };
 const idle: Session = { async finish() {} };
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function read(path: string) {
   let fd: number;
@@ -145,6 +146,6 @@ function read(path: string) {
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 65536 || stat.nlink !== 1) throw new Error("Invalid isolated login file.");
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(fd));
+    return utf8Decoder.decode(readFileSync(fd));
   } finally { closeSync(fd); }
 }
