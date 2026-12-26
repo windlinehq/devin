@@ -78,6 +78,10 @@ bun ../core/bin/windline.ts plugin devin models --json
 
 `login`, `logout`, and `status` run through the isolated Devin profile. `status --json` reports whether that profile is logged in. `models --json` uses the same private config and data directories as Agent runs.
 
+Run `windline plugin devin setup` from a local terminal to sign in, check an existing isolated login, or select the Devin executable. Setup asks before opening the profile or saving an executable. After sign-in it checks the profile and shows the catalog command. If Windline is already running, reload Devin to refresh its catalog.
+
+Saving the executable from setup requires a Core version with local setup config support. You can also set `devinPath` in `config.toml` or install the executable on `PATH`.
+
 ## Windline secret storage
 
 New file-based logins use Windline secrets when available. The native CLI still needs `data/devin/credentials.toml` under the plugin data directory during use. Windline restores it with mode 0600 for the operation, saves any refreshed credentials and removes the working copy after the last concurrent call. A crash or failed save can leave the private file behind. Check the file before retrying migration, which imports the local copy if it differs. Native OS keychain entries remain with the CLI.

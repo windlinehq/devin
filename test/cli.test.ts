@@ -39,6 +39,59 @@ afterEach(() => {
 });
 
 describe("windline-devin CLI", () => {
+  it("confirms setup before opening the isolated login and verifies after sign-in", async () => {
+    const messages: string[] = [];
+    const calls: string[] = [];
+    let confirmed = false;
+    const prompts: CliPrompts = {
+      async select<T extends string>() { return "login" as T; },
+      async confirm(_message, initial) { expect(initial).toBe(false); return confirmed; },
+      async text() { throw new Error("Unexpected text prompt"); },
+      async multiselect() { throw new Error("Unexpected multiselect"); },
+      async password() { throw new Error("Unexpected password prompt"); },
+    };
+    const io = { out: (line: string) => messages.push(line), err: (line: string) => messages.push(line) };
+    const cli = createPluginCliHost({ interactive: true, io, prompts });
+    const piped = createPluginCliHost({ interactive: false, io, prompts });
+    const run = registerCli(context, {
+      async status() { calls.push("checked"); return { isolatedLogin: true }; },
+      async login() { calls.push("signed in"); },
+      async logout() { throw new Error("Unexpected logout"); },
+      async models() { throw new Error("Unexpected catalog fetch"); },
+    }, async ([command], work) => { calls.push(command!); return work(); });
+    const invocation = { userId: "root" };
+    expect(await run(["setup", "--help"], cli, invocation)).toBe(0);
+    expect(await run(["setup", "--json"], cli, invocation)).toBe(2);
+    expect(await run(["setup"], piped, invocation)).toBe(2);
+    expect(await run(["setup"], cli, invocation)).toBe(0);
+    expect(calls).toEqual([]);
+    confirmed = true;
+    expect(await run(["setup"], cli, invocation)).toBe(0);
+    expect(calls).toEqual(["login", "signed in", "status", "checked"]);
+    expect(messages.join("\n")).toContain("windline plugin reload devin");
+  });
+
+  it("saves an executable through local setup and leaves sign-in for a separate confirmation", async () => {
+    const prompts: CliPrompts = {
+      async select<T extends string>() { return "executable" as T; },
+      async confirm(_message, initial) { expect(initial).toBe(false); return true; },
+      async text() { return process.execPath; },
+      async multiselect() { throw new Error("Unexpected multiselect"); },
+      async password() { throw new Error("Unexpected password prompt"); },
+    };
+    const cli = createPluginCliHost({ interactive: true, prompts, io: { out: () => {}, err: () => {} } });
+    const pluginContext = { ...context, config: { get: () => ({}) } } as PluginContext;
+    const unexpected = async (): Promise<never> => { throw new Error("Unexpected native command"); };
+    const run = registerCli(pluginContext, { status: unexpected, login: unexpected, logout: unexpected, models: unexpected });
+    expect(await run(["setup"], cli, { userId: "root" })).toBe(1);
+    let writes = 0;
+    expect(await run(["setup"], cli, { userId: "root", setupConfig: { async patch(input) {
+      expect(input).toEqual({ devinPath: Bun.which(process.execPath) });
+      writes++;
+    } } })).toBe(0);
+    expect(writes).toBe(1);
+  });
+
   it("uses injected menu prompts and cancels without running provider actions", async () => {
     const out: string[] = [];
     const prompts: CliPrompts = {

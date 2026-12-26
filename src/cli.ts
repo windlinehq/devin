@@ -1,4 +1,4 @@
-import type { CliDocSpec, ModelInfo, PluginCliHost, PluginContext } from "@windline/sdk";
+import type { CliDocSpec, ConfigPatch, ModelInfo, PluginCliHost, PluginContext, PluginRunInvocation } from "@windline/sdk";
 
 export interface CliActions {
   status(): Promise<unknown>;
@@ -7,13 +7,14 @@ export interface CliActions {
   models(): Promise<readonly ModelInfo[]>;
 }
 
-type CliCommand = "login" | "logout" | "status" | "models";
-const commands: readonly CliCommand[] = ["login", "logout", "status", "models"];
+type CliCommand = "setup" | "login" | "logout" | "status" | "models";
+const commands: readonly CliCommand[] = ["setup", "login", "logout", "status", "models"];
 export const devinCliDoc: CliDocSpec = {
   title: "Windline Devin",
   command: "windline plugin devin",
   sections: [
     { title: "Account", commands: [
+      { name: "setup", hint: "Set up or check the isolated Devin login", tip: "Run in a terminal. Devin must be on PATH or configured with devinPath." },
       { name: "status", hint: "Show authentication status", args: "[--json]" },
       { name: "login", hint: "Sign in to the isolated Devin profile" },
       { name: "logout", hint: "Sign out of the isolated Devin profile", args: "[--json]" },
@@ -23,6 +24,7 @@ export const devinCliDoc: CliDocSpec = {
   ],
 };
 const usage = `Usage
+  windline plugin devin setup
   windline plugin devin migrate-secrets
   windline plugin devin login
   windline plugin devin logout [--json]
@@ -75,9 +77,17 @@ export async function resolveDevinCliArgs(args: readonly string[], cli?: PluginC
   return cli.browseMenu(devinCliDoc);
 }
 
-export function registerCli(context: PluginContext, actions: CliActions): (args: readonly string[], cli?: PluginCliHost) => Promise<number> {
+type SetupInvocation = Pick<PluginRunInvocation, "userId"> & {
+  readonly setupConfig?: { patch(input: ConfigPatch): Promise<void> };
+};
+
+export function registerCli(
+  context: PluginContext,
+  actions: CliActions,
+  runNative: (args: readonly string[], work: () => Promise<number>) => Promise<number> = (_args, work) => work(),
+): (args: readonly string[], cli?: PluginCliHost, invocation?: SetupInvocation) => Promise<number> {
   if (context.name !== "windline-devin") throw new Error(`Devin CLI cannot register for plugin ${JSON.stringify(context.name)}.`);
-  return async (inputArgs: readonly string[], cli?: PluginCliHost): Promise<number> => {
+  return async (inputArgs, cli, invocation): Promise<number> => {
     const topic = cli ? cli.parseHelpTopic(inputArgs, devinCliDoc)
       : inputArgs[0] === "help" ? inputArgs.slice(1)
         : inputArgs.length === 1 && ["--help", "-h"].includes(inputArgs[0]!) ? []
@@ -88,7 +98,7 @@ export function registerCli(context: PluginContext, actions: CliActions): (args:
       if (rendered) { out(cli, rendered); return 0; }
       if (topic.length === 1 && commands.includes(topic[0] as CliCommand)) {
         const command = topic[0] as CliCommand;
-        out(cli, `Usage\n  windline plugin devin ${command}${command === "login" ? "" : command === "logout" || command === "status" || command === "models" ? " [--json]" : ""}`);
+        out(cli, `Usage\n  windline plugin devin ${command}${command === "setup" || command === "login" ? "" : " [--json]"}`);
         return 0;
       }
       return usageFailure(cli, "Unknown help topic.", []);
@@ -96,6 +106,62 @@ export function registerCli(context: PluginContext, actions: CliActions): (args:
     const [command, ...rest] = inputArgs;
     if (!command) { out(cli, usage); return 0; }
     if (!commands.includes(command as CliCommand)) return usageFailure(cli, `Unknown Devin command "${command}".`, []);
+    if (command === "setup") {
+      if (rest.length || !cli?.interactive || invocation?.userId !== "root") {
+        const message = "Run windline plugin devin setup without arguments in a local terminal.";
+        if (cli) return cli.printUsageError(message, devinCliDoc, ["setup"]);
+        err(cli, message);
+        return 2;
+      }
+      try {
+        const choice = await cli.prompts.select("Devin setup", [
+          { value: "status", label: "Check existing login" },
+          { value: "login", label: "Sign in to the isolated Devin profile" },
+          { value: "executable", label: "Set the Devin executable" },
+          { value: "exit", label: "Exit" },
+        ]);
+        if (choice === "exit") return 0;
+        if (choice === "executable") {
+          if (!invocation.setupConfig) {
+            err(cli, "Update Windline Core to save the executable here, or set devinPath under windline-devin in config.toml.");
+            return 1;
+          }
+          const validate = (value: string) => Bun.which(value) ? undefined : "Enter the path to an executable Devin CLI or its name on PATH.";
+          const executable = await cli.prompts.text("Devin executable", { validate });
+          const devinPath = Bun.which(executable);
+          if (!devinPath) return cli.printUsageError("Choose an executable file.", devinCliDoc, ["setup"]);
+          if (devinPath === context.config.get().devinPath) {
+            out(cli, "This Devin executable is already saved.");
+          } else {
+            if (!await cli.prompts.confirm("Save this Devin executable for Windline?", false)) return 0;
+            await invocation.setupConfig.patch({ devinPath });
+            out(cli, "Saved. If Windline is running, use windline plugin reload devin to refresh the runtime.");
+          }
+          out(cli, "Run windline plugin devin setup to sign in or check the isolated login.");
+          return 0;
+        }
+        const question = choice === "login" ? "Start Devin sign-in for Windline's isolated profile?"
+          : "Open Windline's isolated Devin profile and check its sign-in status?";
+        if (!await cli.prompts.confirm(question, false)) return 0;
+        if (choice === "login") await runNative(["login"], async () => { await actions.login(); return 0; });
+        return await runNative(["status"], async () => {
+          const status = await actions.status() as { isolatedLogin?: boolean } | null;
+          if (typeof status?.isolatedLogin !== "boolean") throw new Error("Unexpected Devin status.");
+          printStatus({ isolatedLogin: status.isolatedLogin }, false, cli);
+          if (!status.isolatedLogin) {
+            out(cli, "Run windline plugin devin setup and choose sign-in.");
+            return choice === "login" ? 1 : 0;
+          }
+          out(cli, "Check the catalog with windline plugin devin models.");
+          if (choice === "login") out(cli, "If the runtime is running, use windline plugin reload devin to refresh its catalog. Otherwise start it with windline runtime.");
+          return 0;
+        });
+      } catch (error) {
+        if (cli.isCancelled(error)) return cli.printError(error);
+        err(cli, "Could not complete Devin setup. Check the isolated profile and that Devin is installed on PATH or set devinPath in config.toml. Run windline plugin devin status to check the result.");
+        return 1;
+      }
+    }
     if (command === "login") {
       if (rest.length) return usageFailure(cli, "Check the arguments for login.", ["login"]);
       try { await actions.login(); const text = "Devin login completed."; out(cli, cli?.ui.color ? cli.ui.pc.green(text) : text); return 0; }

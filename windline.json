@@ -22,7 +22,7 @@
         "description": "Executable path used for new Devin processes.",
         "type": "string",
         "minLength": 1,
-        "x-windline": { "live": true }
+        "x-windline": { "live": true, "setup": true }
       },
       "allowNativeTools": {
         "title": "Allow Devin built-ins",

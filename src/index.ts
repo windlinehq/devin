@@ -107,11 +107,11 @@ export default {
       login: () => runAuthCommand(context, readConfig(), "login"),
       logout: () => runAuthCommand(context, readConfig(), "logout"),
       models: () => current.cliModels(),
-    });
+    }, (args, work) => current.login.cli(args, work));
     let selectedArgs: readonly string[] | undefined;
     try { selectedArgs = await resolveDevinCliArgs(args, cli); }
     catch (error) { return cli?.printError(error) ?? 1; }
     if (!selectedArgs) return 0;
-    return current.login.cli(selectedArgs, () => runCli(selectedArgs!, cli));
+    return current.login.cli(selectedArgs, () => runCli(selectedArgs!, cli, invocation));
   },
 };
