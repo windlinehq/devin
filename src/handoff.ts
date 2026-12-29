@@ -7,6 +7,7 @@ import type {
   InferenceRunRequest,
 } from "@windline/sdk";
 import { DevinError } from "./errors.js";
+import { isImportableEntry } from "./session-cache.js";
 import { isBase64, isMimeType } from "./validation.js";
 
 const DEFAULT_TOKEN_CAP = 16_000;
@@ -648,11 +649,6 @@ function safeNumber(value: unknown): string {
 function lastIndexWhere<T>(values: T[], predicate: (value: T) => boolean): number {
   for (let index = values.length - 1; index >= 0; index -= 1) if (predicate(values[index]!)) return index;
   return -1;
-}
-
-function isImportableEntry(entry: HandoffEntry): boolean {
-  return !entry.parts.some((part) => part.type === "compaction") || entry.parts.some((part) =>
-    part.type === "compaction" && typeof part.summary === "string" && part.summary.length > 0);
 }
 
 function isHandoffShape(value: unknown): value is ContextHandoff {
