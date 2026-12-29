@@ -7,6 +7,7 @@ import type {
   InferenceRunRequest,
 } from "@windline/sdk";
 import { DevinError } from "./errors.js";
+import { isBase64, isMimeType } from "./validation.js";
 
 const DEFAULT_TOKEN_CAP = 16_000;
 const MAX_TOKEN_CAP = 64_000;
@@ -24,12 +25,6 @@ const TEXT_MIME_TYPES = new Set([
   "application/x-javascript", "application/x-ndjson", "application/x-sh", "application/yaml",
 ]);
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
-const BASE64_CHAR = new Uint8Array(128);
-for (let c = 65; c <= 90; c++) BASE64_CHAR[c] = 1; // A-Z
-for (let c = 97; c <= 122; c++) BASE64_CHAR[c] = 1; // a-z
-for (let c = 48; c <= 57; c++) BASE64_CHAR[c] = 1; // 0-9
-BASE64_CHAR[43] = 1; // +
-BASE64_CHAR[47] = 1; // /
 
 /** ACP prompt content supported by Devin's session/prompt method. */
 export type DevinPromptBlock =
@@ -704,25 +699,7 @@ function validPositive(value: unknown): value is number {
 }
 
 function validateBase64(data: string): void {
-  if (typeof data !== "string") {
-    throw inferenceError("invalid_request", "Attachment data is not valid base64.");
-  }
-  const len = data.length;
-  if (len === 0) return;
-  if ((len & 3) !== 0) {
-    throw inferenceError("invalid_request", "Attachment data is not valid base64.");
-  }
-  let end = len;
-  if (data.charCodeAt(len - 1) === 61) {
-    end = len - 1;
-    if (data.charCodeAt(len - 2) === 61) end = len - 2;
-  }
-  for (let i = 0; i < end; i += 1) {
-    const code = data.charCodeAt(i);
-    if (code >= 128 || BASE64_CHAR[code] !== 1) {
-      throw inferenceError("invalid_request", "Attachment data is not valid base64.");
-    }
-  }
+  if (!isBase64(data)) throw inferenceError("invalid_request", "Attachment data is not valid base64.");
 }
 
 function base64ByteLength(data: string): number {
@@ -736,9 +713,7 @@ function base64ByteLength(data: string): number {
 }
 
 function validateMimeType(mimeType: string): void {
-  if (typeof mimeType !== "string" || !/^[\w.+-]+\/[\w.+-]+$/.test(mimeType)) {
-    throw inferenceError("invalid_request", "Attachment MIME type is invalid.");
-  }
+  if (!isMimeType(mimeType)) throw inferenceError("invalid_request", "Attachment MIME type is invalid.");
 }
 
 function throwIfAborted(signal: AbortSignal): void {

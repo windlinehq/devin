@@ -43,7 +43,7 @@ function isString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-function isBase64(value: unknown): value is string {
+export function isBase64(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const len = value.length;
   if (len === 0) return true;
@@ -60,7 +60,7 @@ function isBase64(value: unknown): value is string {
   return true;
 }
 
-function isMimeType(value: unknown): value is string {
+export function isMimeType(value: unknown): value is string {
   return typeof value === "string" && MIME_TYPE.test(value);
 }
 
